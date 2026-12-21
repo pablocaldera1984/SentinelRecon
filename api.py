@@ -27,7 +27,12 @@ from core.scoring import evaluate_security_posture
 from core.report_ai import generate_executive_analysis
 from core.cti_notifier import generate_developer_advisory_with_gemini, dispatch_email_and_whatsapp_alert
 from core.firebase_client import get_firestore_client
-from core.security import UserContext, get_current_user_context, validate_security_settings
+from core.security import (
+    UserContext,
+    get_current_user_context,
+    require_legacy_endpoint_access,
+    validate_security_settings,
+)
 from routers.dashboard import router as dashboard_router
 from routers.domains import router as domains_router
 from routers.scans import router as scans_router
@@ -132,9 +137,11 @@ def get_me(user: UserContext = Depends(get_current_user_context)):
     )
 
 
-# TODO Fase 2: proteger o deprecar endpoint legacy
 @app.post("/api/scan")
-async def run_scan(payload: ScanRequest):
+async def run_scan(
+    payload: ScanRequest,
+    _auth: Optional[UserContext] = Depends(require_legacy_endpoint_access),
+):
     domain = payload.domain.strip().lower()
     if not domain:
         raise HTTPException(status_code=400, detail="Debe proporcionar un dominio válido.")
@@ -213,9 +220,11 @@ class ZeroHourScanRequest(BaseModel):
     processed_state_hashes: Optional[List[str]] = []
 
 
-# TODO Fase 2: proteger o deprecar endpoint legacy
 @app.post("/api/cti/zero-hour-scan")
-async def run_zero_hour_scan_endpoint(payload: ZeroHourScanRequest):
+async def run_zero_hour_scan_endpoint(
+    payload: ZeroHourScanRequest,
+    _auth: Optional[UserContext] = Depends(require_legacy_endpoint_access),
+):
     try:
         sweep = await run_zero_hour_cti_sweep(client_domain_or_ip=payload.client_domain_or_ip)
         seen_hashes = set(payload.processed_state_hashes or [])

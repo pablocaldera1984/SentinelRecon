@@ -1,14 +1,16 @@
 # core/security.py
 import os
-from typing import Any, Dict
+import secrets
+from typing import Any, Dict, Optional
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 
 from core.firebase_client import verify_firebase_token
 
 _bearer_scheme = HTTPBearer()
+_optional_bearer_scheme = HTTPBearer(auto_error=False)
 
 
 class UserContext(BaseModel):
@@ -107,3 +109,39 @@ def get_current_user_context(
         tenant_id=tenant_id.strip(),
         role=role,
     )
+
+
+def require_legacy_endpoint_access(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_optional_bearer_scheme),
+    x_internal_api_key: Optional[str] = Header(default=None, alias="X-Internal-API-Key"),
+) -> Optional[UserContext]:
+    """Protege endpoints legacy en producción exigiendo Auth+2FA o X-Internal-API-Key.
+
+    - En ENVIRONMENT=production rechaza peticiones anónimas con 401/403.
+    - Permite llamadas automatizadas de Cloud Scheduler mediante header X-Internal-API-Key
+      comparado en tiempo constante con secrets.compare_digest contra INTERNAL_API_KEY.
+    """
+    validate_security_settings()
+
+    expected_internal_key = os.getenv("INTERNAL_API_KEY", "").strip()
+    if x_internal_api_key is not None and expected_internal_key:
+        if secrets.compare_digest(x_internal_api_key.strip(), expected_internal_key):
+            return None
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="INVALID_INTERNAL_API_KEY",
+        )
+
+    if _is_production():
+        if credentials is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="AUTH_OR_INTERNAL_KEY_REQUIRED",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return get_current_user_context(credentials)
+
+    if credentials is not None:
+        return get_current_user_context(credentials)
+
+    return None
