@@ -1,9 +1,14 @@
 # api.py
 import os
 import asyncio
-from fastapi import FastAPI, HTTPException
+from contextlib import asynccontextmanager
+from typing import Optional, List
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+
+load_dotenv()
 
 from modules.dns_scanner import scan_dns_email
 from modules.web_scanner import scan_web_crypto
@@ -13,23 +18,64 @@ from modules.brand_typosquatting_scanner import scan_brand_typosquatting
 from modules.shadow_dns_scanner import scan_shadow_dns_and_takeover
 from modules.kev_epss_scanner import scan_kev_epss_prioritization
 from modules.cloud_leak_scanner import scan_cloud_storage_leaks
+from modules.zero_hour_cti_scanner import run_zero_hour_cti_sweep
 
 from core.scoring import evaluate_security_posture
 from core.report_ai import generate_executive_analysis
+from core.cti_notifier import generate_developer_advisory_with_gemini, dispatch_email_and_whatsapp_alert
+from core.firebase_client import get_firestore_client
+from core.security import UserContext, get_current_user_context, validate_security_settings
 
-app = FastAPI(title="SentinelRecon EASM & DRPS API", version="2.1.0")
+DEFAULT_LOCAL_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:8080"
+
+
+def _get_allowed_origins() -> List[str]:
+    env = os.getenv("ENVIRONMENT", "development").strip().lower()
+    raw = os.getenv("ALLOWED_ORIGINS", DEFAULT_LOCAL_ALLOWED_ORIGINS)
+    origins = [origin.strip() for origin in raw.split(",") if origin.strip()]
+    if env == "production":
+        origins = [origin for origin in origins if origin != "*"]
+    return origins
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_security_settings()
+    yield
+
+
+validate_security_settings()
+
+app = FastAPI(
+    title="SentinelRecon EASM & DRPS API",
+    version="2.1.0",
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_get_allowed_origins(),
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 
 class ScanRequest(BaseModel):
     domain: str
+
+
+class MeResponse(UserContext):
+    ai_enabled: bool = False
 
 
 @app.get("/")
@@ -37,6 +83,22 @@ def health_check():
     return {"status": "ok", "service": "SentinelRecon EASM + DRPS + TPRM v2.1"}
 
 
+@app.get("/api/v1/me", response_model=MeResponse)
+def get_me(user: UserContext = Depends(get_current_user_context)):
+    db = get_firestore_client()
+    tenant_snapshot = db.collection("tenants").document(user.tenant_id).get()
+    ai_enabled = False
+    if tenant_snapshot.exists:
+        tenant_data = tenant_snapshot.to_dict() or {}
+        ai_enabled = bool(tenant_data.get("ai_enabled", False))
+
+    return MeResponse(
+        **user.model_dump(),
+        ai_enabled=ai_enabled,
+    )
+
+
+# TODO Fase 2: proteger o deprecar endpoint legacy
 @app.post("/api/scan")
 async def run_scan(payload: ScanRequest):
     domain = payload.domain.strip().lower()
@@ -108,11 +170,6 @@ async def run_scan(payload: ScanRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error durante el escaneo: {str(e)}")
 
-# Agregar en api.py de SentinelRecon
-from typing import Optional, List
-from modules.zero_hour_cti_scanner import run_zero_hour_cti_sweep
-from core.cti_notifier import generate_developer_advisory_with_gemini, dispatch_email_and_whatsapp_alert
-
 class ZeroHourScanRequest(BaseModel):
     client_name: str = "Cliente Desarrollador USA"
     client_domain_or_ip: Optional[str] = None
@@ -121,6 +178,8 @@ class ZeroHourScanRequest(BaseModel):
     force_notify_top: bool = False
     processed_state_hashes: Optional[List[str]] = []
 
+
+# TODO Fase 2: proteger o deprecar endpoint legacy
 @app.post("/api/cti/zero-hour-scan")
 async def run_zero_hour_scan_endpoint(payload: ZeroHourScanRequest):
     try:

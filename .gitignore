@@ -1,7 +1,12 @@
 venv/
+.venv/
 .env
+serviceAccountKey.json
+*firebase-adminsdk*.json
 __pycache__/
 *.pyc
+.pytest_cache/
 reporte_*.html
 .DS_Store
+passive_inventory_*.txt
 passive_inventory_*
