@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 reporte_*.html
 .DS_Store
+passive_inventory_*
