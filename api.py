@@ -2,10 +2,13 @@
 import os
 import asyncio
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Optional, List
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 load_dotenv()
@@ -77,6 +80,10 @@ app.include_router(dashboard_router)
 app.include_router(domains_router)
 app.include_router(scans_router)
 
+FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
+if FRONTEND_DIR.is_dir():
+    app.mount("/portal/static", StaticFiles(directory=str(FRONTEND_DIR)), name="portal_static")
+
 
 class ScanRequest(BaseModel):
     domain: str
@@ -89,6 +96,25 @@ class MeResponse(UserContext):
 @app.get("/")
 def health_check():
     return {"status": "ok", "service": "SentinelRecon EASM + DRPS + TPRM v2.1"}
+
+
+@app.get("/api/v1/public/firebase-config")
+def get_public_firebase_config():
+    """Retorna únicamente configuración pública web de Firebase (nunca claves privadas ni LLM)."""
+    return {
+        "apiKey": os.getenv("FIREBASE_WEB_API_KEY", "").strip(),
+        "authDomain": os.getenv("FIREBASE_AUTH_DOMAIN", "").strip(),
+        "projectId": os.getenv("FIREBASE_PROJECT_ID", "").strip(),
+    }
+
+
+@app.get("/portal", include_in_schema=False)
+@app.get("/portal/", include_in_schema=False)
+def serve_portal():
+    index_path = FRONTEND_DIR / "index.html"
+    if not index_path.is_file():
+        raise HTTPException(status_code=404, detail="PORTAL_NOT_FOUND")
+    return FileResponse(str(index_path), media_type="text/html")
 
 
 @app.get("/api/v1/me", response_model=MeResponse)

@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SentinelRecon — Portal Multi-Tenant EASM</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            navy: {
+              950: '#041329',
+              900: '#0f172a',
+            },
+          },
+        },
+      },
+    };
+  </script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" defer></script>
+  <style>
+    body {
+      background: radial-gradient(circle at 15% 15%, rgba(6, 182, 212, 0.12), transparent 38%),
+                  radial-gradient(circle at 85% 10%, rgba(16, 185, 129, 0.10), transparent 35%),
+                  linear-gradient(160deg, #041329 0%, #0f172a 55%, #041329 100%);
+      min-height: 100vh;
+    }
+    .glass-card {
+      background: rgba(15, 23, 42, 0.72);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(51, 65, 85, 0.75);
+    }
+  </style>
+</head>
+<body class="text-slate-100 antialiased selection:bg-cyan-500/30 selection:text-cyan-200">
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-5 right-5 z-50 flex flex-col gap-2 max-w-sm"></div>
+
+  <!-- 1. LOADING VIEW -->
+  <section id="view-loading" class="min-h-screen flex items-center justify-center p-6">
+    <div class="glass-card rounded-2xl p-8 text-center max-w-sm w-full shadow-2xl">
+      <div class="w-10 h-10 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
+      <h1 class="text-lg font-semibold text-white">SentinelRecon Portal</h1>
+      <p class="text-sm text-slate-400 mt-1">Verificando sesión segura y estado 2FA...</p>
+    </div>
+  </section>
+
+  <!-- 2. LOGIN VIEW -->
+  <section id="view-login" class="hidden min-h-screen flex items-center justify-center p-6">
+    <div class="glass-card rounded-2xl p-8 max-w-md w-full shadow-2xl">
+      <div class="flex items-center gap-3 mb-6">
+        <div class="w-11 h-11 rounded-xl bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center text-cyan-400">
+          <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l8 4v5c0 5.25-3.5 9.74-8 11-4.5-1.26-8-5.75-8-11V7l8-4z" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="text-xl font-bold tracking-tight text-white">SentinelRecon</h1>
+          <p class="text-xs text-cyan-400 font-medium uppercase tracking-wider">Portal EASM Multi-Tenant • 2FA Obligatorio</p>
+        </div>
+      </div>
+
+      <div id="login-config-warning" class="hidden mb-4 rounded-lg bg-amber-500/10 border border-amber-500/40 p-3 text-xs text-amber-200">
+        Configuración pública de Firebase incompleta en el servidor (<code>FIREBASE_WEB_API_KEY</code>, <code>FIREBASE_AUTH_DOMAIN</code>, <code>FIREBASE_PROJECT_ID</code>).
+      </div>
+
+      <div id="login-error" class="hidden mb-4 rounded-lg bg-red-500/10 border border-red-500/40 p-3 text-xs text-red-200"></div>
+
+      <form id="login-form" class="space-y-4">
+        <div>
+          <label for="login-email" class="block text-xs font-medium text-slate-300 mb-1.5">Correo Corporativo</label>
+          <input id="login-email" type="email" required autocomplete="username"
+            placeholder="nombre@empresa.cl"
+            class="w-full rounded-lg bg-slate-950/80 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400" />
+        </div>
+        <div>
+          <label for="login-password" class="block text-xs font-medium text-slate-300 mb-1.5">Contraseña</label>
+          <input id="login-password" type="password" required autocomplete="current-password"
+            placeholder="••••••••••••"
+            class="w-full rounded-lg bg-slate-950/80 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400 focus:ring-1 focus:ring-cyan-400" />
+        </div>
+        <button id="login-submit" type="submit"
+          class="w-full rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold py-2.5 text-sm transition shadow-lg shadow-cyan-500/20 disabled:opacity-50">
+          Iniciar Sesión Segura
+        </button>
+      </form>
+
+      <div class="mt-6 pt-4 border-t border-slate-800 flex items-center justify-between text-[11px] text-slate-400">
+        <span class="inline-flex items-center gap-1.5">
+          <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
+          2FA TOTP (Google Authenticator)
+        </span>
+        <span>Aislamiento por Tenant</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. 2FA CHALLENGE MODAL VIEW (Existing TOTP) -->
+  <section id="view-mfa-challenge" class="hidden min-h-screen flex items-center justify-center p-6">
+    <div class="glass-card rounded-2xl p-8 max-w-md w-full shadow-2xl">
+      <div class="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-medium mb-4">
+        <span>Verificación en Dos Pasos (TOTP)</span>
+      </div>
+      <h2 class="text-xl font-bold text-white">Ingresa tu código 2FA</h2>
+      <p class="text-sm text-slate-400 mt-1">
+        Abre <strong class="text-slate-200">Google Authenticator</strong> e introduce el código temporal de 6 dígitos para completar el acceso.
+      </p>
+
+      <div id="challenge-error" class="hidden mt-4 rounded-lg bg-red-500/10 border border-red-500/40 p-3 text-xs text-red-200"></div>
+
+      <form id="mfa-challenge-form" class="mt-5 space-y-4">
+        <div>
+          <label for="challenge-totp-code" class="block text-xs font-medium text-slate-300 mb-1.5">Código de 6 dígitos</label>
+          <input id="challenge-totp-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required
+            autocomplete="one-time-code" placeholder="000000"
+            class="w-full text-center tracking-[0.45em] font-mono text-2xl rounded-lg bg-slate-950/80 border border-slate-700 px-4 py-3 text-white placeholder-slate-600 focus:outline-none focus:border-emerald-400 focus:ring-1 focus:ring-emerald-400" />
+        </div>
+        <div class="flex gap-3">
+          <button id="challenge-submit" type="submit"
+            class="flex-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-2.5 text-sm transition disabled:opacity-50">
+            Verificar y Entrar
+          </button>
+          <button id="challenge-cancel" type="button"
+            class="px-4 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm transition">
+            Volver
+          </button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <!-- 4. MANDATORY 2FA TOTP ENROLLMENT VIEW -->
+  <section id="view-mfa-enroll" class="hidden min-h-screen flex items-center justify-center p-6">
+    <div class="glass-card rounded-2xl p-8 max-w-lg w-full shadow-2xl">
+      <div class="flex items-center justify-between gap-3 mb-4">
+        <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 text-xs font-semibold">
+          Requisito Obligatorio de Seguridad
+        </span>
+        <button id="enroll-logout-btn" type="button" class="text-xs text-slate-400 hover:text-white underline">
+          Cerrar Sesión
+        </button>
+      </div>
+
+      <h2 class="text-xl font-bold text-white">Configurar 2FA Obligatorio</h2>
+      <p class="text-sm text-slate-400 mt-1">
+        El acceso al perímetro de tu organización exige autenticación de doble factor con <strong class="text-slate-200">Google Authenticator</strong>.
+      </p>
+
+      <div id="enroll-error" class="hidden mt-4 rounded-lg bg-red-500/10 border border-red-500/40 p-3 text-xs text-red-200"></div>
+
+      <div class="mt-5 grid grid-cols-1 sm:grid-cols-2 gap-5 items-center bg-slate-950/60 border border-slate-800 rounded-xl p-4">
+        <div class="flex flex-col items-center">
+          <div id="totp-qr-container" class="bg-white p-3 rounded-xl shadow-inner min-w-[180px] min-h-[180px] flex items-center justify-center">
+            <span class="text-xs text-slate-500">Generando QR...</span>
+          </div>
+          <span class="text-[11px] text-slate-400 mt-2">Escanea con Google Authenticator</span>
+        </div>
+        <div class="space-y-3">
+          <div>
+            <p class="text-xs font-semibold text-slate-300 mb-1">1. Clave Manual (opcional)</p>
+            <div class="flex items-center gap-2">
+              <code id="totp-secret-key" class="flex-1 bg-slate-900 border border-slate-700 rounded-md px-2.5 py-2 text-xs font-mono text-cyan-300 break-all">
+                Cargando...
+              </code>
+              <button id="btn-copy-secret" type="button"
+                class="px-2.5 py-2 rounded-md bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700">
+                Copiar
+              </button>
+            </div>
+          </div>
+          <p class="text-xs text-slate-400 leading-relaxed">
+            2. Ingresa abajo el código de 6 dígitos generado por tu aplicación para activar el escudo 2FA y acceder al portal.
+          </p>
+        </div>
+      </div>
+
+      <form id="mfa-enroll-form" class="mt-5 space-y-4">
+        <div>
+          <label for="enroll-totp-code" class="block text-xs font-medium text-slate-300 mb-1.5">Código de Confirmación (6 dígitos)</label>
+          <input id="enroll-totp-code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required
+            autocomplete="one-time-code" placeholder="123456"
+            class="w-full text-center tracking-[0.45em] font-mono text-2xl rounded-lg bg-slate-950/80 border border-slate-700 px-4 py-3 text-white placeholder-slate-600 focus:outline-none focus:border-emerald-400 focus:ring-1 focus:ring-emerald-400" />
+        </div>
+        <button id="enroll-submit" type="submit"
+          class="w-full rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold py-2.5 text-sm transition disabled:opacity-50">
+          Activar 2FA y Acceder al Portal
+        </button>
+      </form>
+    </div>
+  </section>
+
+  <!-- 5. TENANT NOT ASSIGNED VIEW -->
+  <section id="view-no-tenant" class="hidden min-h-screen flex items-center justify-center p-6">
+    <div class="glass-card rounded-2xl p-8 max-w-md w-full text-center shadow-2xl">
+      <div class="w-12 h-12 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 flex items-center justify-center mx-auto mb-4">
+        <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z" />
+        </svg>
+      </div>
+      <h2 class="text-lg font-bold text-white">Tenant No Asignado</h2>
+      <p class="text-sm text-slate-400 mt-2">
+        Tu cuenta pasó la autenticación 2FA correctamente, pero aún no tiene un <code>tenant_id</code> asignado. Contacta al administrador para completar tu onboarding.
+      </p>
+      <button id="no-tenant-logout-btn" type="button"
+        class="mt-6 px-5 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-sm text-white font-medium border border-slate-700">
+        Cerrar Sesión
+      </button>
+    </div>
+  </section>
+
+  <!-- 6. AUTHENTICATED PORTAL SHELL -->
+  <div id="view-portal" class="hidden min-h-screen flex flex-col">
+    <!-- Top Bar -->
+    <header class="sticky top-0 z-30 border-b border-slate-800/90 bg-navy-950/90 backdrop-blur-md">
+      <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-3">
+          <div class="w-9 h-9 rounded-lg bg-cyan-500/15 border border-cyan-400/30 flex items-center justify-center text-cyan-400">
+            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l8 4v5c0 5.25-3.5 9.74-8 11-4.5-1.26-8-5.75-8-11V7l8-4z" />
+            </svg>
+          </div>
+          <div>
+            <div class="flex items-center gap-2">
+              <span class="font-bold text-white tracking-tight">SentinelRecon</span>
+              <span id="nav-tenant-id" class="px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-cyan-300 text-xs font-mono"></span>
+            </div>
+            <p class="text-[11px] text-slate-400">Gestión de Superficie Externa (EASM)</p>
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-2.5">
+          <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-xs font-medium">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+            2FA TOTP Activo
+          </span>
+          <span id="nav-ai-badge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-xs font-medium">
+            Modo 100% Determinista / Cero IA
+          </span>
+          <div class="hidden md:flex items-center gap-2 pl-2 border-l border-slate-800 text-xs text-slate-300">
+            <span id="nav-user-email" class="font-medium"></span>
+            <span id="nav-user-role" class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 uppercase text-[10px]"></span>
+          </div>
+          <button id="btn-logout" type="button"
+            class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-red-500/20 hover:text-red-200 hover:border-red-500/40 text-slate-300 border border-slate-700 text-xs font-medium transition">
+            Cerrar Sesión
+          </button>
+        </div>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex gap-1 overflow-x-auto border-t border-slate-800/60">
+        <button data-tab="summary" class="nav-tab px-4 py-2.5 text-sm font-medium border-b-2 border-cyan-400 text-cyan-300 whitespace-nowrap transition">
+          Resumen
+        </button>
+        <button data-tab="domains" class="nav-tab px-4 py-2.5 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">
+          Dominios
+        </button>
+        <button data-tab="findings" class="nav-tab px-4 py-2.5 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">
+          Hallazgos y Activos
+        </button>
+        <button data-tab="audit" class="nav-tab px-4 py-2.5 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200 whitespace-nowrap transition">
+          Audit Log
+        </button>
+      </nav>
+    </header>
+
+    <!-- Main Content -->
+    <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
+
+      <!-- TAB 1: RESUMEN -->
+      <section id="tab-summary" class="tab-panel space-y-6">
+        <div class="flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2 class="text-xl font-bold text-white">Resumen Ejecutivo de Postura</h2>
+            <p class="text-sm text-slate-400">Visibilidad consolidada del perímetro externo asignado a tu tenant.</p>
+          </div>
+          <button id="btn-refresh-summary" type="button"
+            class="px-3.5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition">
+            Actualizar Datos
+          </button>
+        </div>
+
+        <!-- Deterministic / Zero-AI Banner -->
+        <div id="summary-zero-ai-banner" class="glass-card rounded-xl p-4 border-emerald-500/30 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-3">
+            <span class="px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-xs font-bold uppercase tracking-wide">
+              Motor 100% Determinista (Cero IA)
+            </span>
+            <p class="text-xs text-slate-300">
+              Análisis basado exclusivamente en reglas verificables. Ningún dato de tu perímetro se envía a modelos LLM externos.
+            </p>
+          </div>
+        </div>
+
+        <!-- KPI Grid -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div class="glass-card rounded-xl p-5">
+            <p class="text-xs uppercase tracking-wider text-slate-400 font-semibold">Dominios</p>
+            <p id="kpi-domains-total" class="text-3xl font-bold text-white mt-2">0</p>
+            <div class="mt-3 flex items-center gap-3 text-xs">
+              <span class="text-emerald-400 font-medium"><span id="kpi-domains-verified">0</span> Verificados</span>
+              <span class="text-slate-600">•</span>
+              <span class="text-amber-400 font-medium"><span id="kpi-domains-pending">0</span> Pendientes</span>
+            </div>
+          </div>
+
+          <div class="glass-card rounded-xl p-5">
+            <p class="text-xs uppercase tracking-wider text-slate-400 font-semibold">Activos Monitoreados</p>
+            <p id="kpi-assets-total" class="text-3xl font-bold text-white mt-2">0</p>
+            <div class="mt-3 flex items-center gap-3 text-xs">
+              <span class="text-cyan-400 font-medium"><span id="kpi-assets-regular">0</span> Estándar</span>
+              <span class="text-slate-600">•</span>
+              <span class="text-amber-300 font-medium"><span id="kpi-assets-wildcards">0</span> Wildcards</span>
+            </div>
+          </div>
+
+          <div class="glass-card rounded-xl p-5">
+            <p class="text-xs uppercase tracking-wider text-slate-400 font-semibold">Hallazgos Críticos / Altos</p>
+            <p id="kpi-findings-crit-high" class="text-3xl font-bold text-white mt-2">0</p>
+            <div class="mt-3 flex items-center gap-3 text-xs">
+              <span class="text-red-400 font-semibold">CRITICAL: <span id="kpi-sev-critical">0</span></span>
+              <span class="text-slate-600">•</span>
+              <span class="text-amber-400 font-semibold">HIGH: <span id="kpi-sev-high">0</span></span>
+            </div>
+          </div>
+
+          <div class="glass-card rounded-xl p-5">
+            <p class="text-xs uppercase tracking-wider text-slate-400 font-semibold">Hallazgos Medios / Bajos</p>
+            <p id="kpi-findings-med-low" class="text-3xl font-bold text-white mt-2">0</p>
+            <div class="mt-3 flex items-center gap-3 text-xs">
+              <span class="text-cyan-300 font-medium">MEDIUM: <span id="kpi-sev-medium">0</span></span>
+              <span class="text-slate-600">•</span>
+              <span class="text-slate-300 font-medium">LOW: <span id="kpi-sev-low">0</span></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: DOMINIOS -->
+      <section id="tab-domains" class="tab-panel hidden space-y-6">
+        <div class="glass-card rounded-xl p-5">
+          <h2 class="text-lg font-bold text-white">Agregar Dominio (Autoservicio DNS TXT)</h2>
+          <p class="text-xs text-slate-400 mt-1">
+            Registra un dominio raíz sin protocolos ni rutas (ej. <code>ejemplo.cl</code>). El escaneo activo de solo lectura se habilita únicamente tras verificar la propiedad vía registro TXT.
+          </p>
+          <form id="add-domain-form" class="mt-4 flex flex-col sm:flex-row gap-3">
+            <input id="input-domain-fqdn" type="text" required placeholder="ejemplo.cl"
+              class="flex-1 rounded-lg bg-slate-950/80 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400" />
+            <button id="btn-add-domain" type="submit"
+              class="px-5 py-2.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm transition whitespace-nowrap">
+              Registrar Dominio
+            </button>
+          </form>
+        </div>
+
+        <div class="glass-card rounded-xl overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <h3 class="text-sm font-semibold text-white">Dominios del Tenant</h3>
+            <button id="btn-refresh-domains" type="button" class="text-xs text-cyan-400 hover:text-cyan-300">
+              Refrescar
+            </button>
+          </div>
+          <div id="domains-list-container" class="divide-y divide-slate-800/80">
+            <div class="p-6 text-sm text-slate-400">Cargando dominios...</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: HALLAZGOS Y ACTIVOS -->
+      <section id="tab-findings" class="tab-panel hidden space-y-6">
+        <!-- Findings Card -->
+        <div class="glass-card rounded-xl overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-lg font-bold text-white">Hallazgos de Seguridad</h2>
+              <p class="text-xs text-slate-400">Alertas deterministas con prioridad en Dangling IP / Subdomain Takeover.</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <select id="filter-finding-severity"
+                class="rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400">
+                <option value="">Todas las severidades</option>
+                <option value="CRITICAL">CRITICAL</option>
+                <option value="HIGH">HIGH</option>
+                <option value="MEDIUM">MEDIUM</option>
+                <option value="LOW">LOW</option>
+              </select>
+              <button id="btn-refresh-findings" type="button"
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200">
+                Refrescar
+              </button>
+            </div>
+          </div>
+          <div id="findings-container" class="divide-y divide-slate-800/80">
+            <div class="p-6 text-sm text-slate-400">Cargando hallazgos...</div>
+          </div>
+        </div>
+
+        <!-- Assets Card -->
+        <div class="glass-card rounded-xl overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-800 flex items-center justify-between">
+            <div>
+              <h3 class="text-base font-bold text-white">Inventario de Activos Descubiertos</h3>
+              <p class="text-xs text-slate-400">Subdominios recolectados en modo pasivo con separación explícita de ramas Wildcard DNS.</p>
+            </div>
+          </div>
+          <div class="overflow-x-auto">
+            <table class="w-full text-left text-xs">
+              <thead class="bg-slate-950/60 text-slate-400 uppercase tracking-wider border-b border-slate-800">
+                <tr>
+                  <th class="px-5 py-3">Subdominio</th>
+                  <th class="px-5 py-3">Estado DNS</th>
+                  <th class="px-5 py-3">Tipo</th>
+                  <th class="px-5 py-3">IPs / CNAME</th>
+                  <th class="px-5 py-3">Fuentes</th>
+                </tr>
+              </thead>
+              <tbody id="assets-table-body" class="divide-y divide-slate-800/70">
+                <tr><td colspan="5" class="px-5 py-6 text-slate-400">Cargando activos...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 4: AUDIT LOG -->
+      <section id="tab-audit" class="tab-panel hidden space-y-4">
+        <div class="glass-card rounded-xl overflow-hidden">
+          <div class="px-5 py-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 class="text-lg font-bold text-white">Audit Log — Historial Cronológico</h2>
+              <p class="text-xs text-slate-400">Registro inmutable de cambios de infraestructura (<code>PERIMETER_DIFF</code>) y acciones de usuarios (<code>PORTAL_ACTION</code>).</p>
+            </div>
+            <div class="flex items-center gap-2">
+              <select id="filter-audit-type"
+                class="rounded-lg bg-slate-950 border border-slate-700 px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400">
+                <option value="">Todos los eventos</option>
+                <option value="PERIMETER_DIFF">PERIMETER_DIFF (Infraestructura)</option>
+                <option value="PORTAL_ACTION">PORTAL_ACTION (Usuarios)</option>
+              </select>
+              <button id="btn-refresh-audit" type="button"
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200">
+                Refrescar
+              </button>
+            </div>
+          </div>
+          <div id="audit-timeline-container" class="p-5 space-y-3">
+            <div class="text-sm text-slate-400">Cargando historial...</div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <script type="module" src="/portal/static/js/app.js"></script>
+</body>
+</html>
