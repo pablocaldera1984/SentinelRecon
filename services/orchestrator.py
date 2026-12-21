@@ -11,6 +11,8 @@ from modules.dns_scanner import scan_dns_email
 from modules.passive_subdomain_scanner import run_deep_passive_enumeration
 from modules.web_scanner import get_ssl_certificate_info
 from services.audit_logger import log_audit_event
+from services.deterministic_engine import build_deterministic_finding, is_ai_allowed
+from services.diff_engine import compute_perimeter_diff, persist_perimeter_diff_events
 
 
 def _make_asset_id(subdomain: str) -> str:
@@ -40,14 +42,27 @@ def _is_record_wildcard(
     return False
 
 
+def _load_domain_assets(tenant_ref: Any, domain_id: str, fqdn: str) -> List[Dict[str, Any]]:
+    assets: List[Dict[str, Any]] = []
+    try:
+        for snap in tenant_ref.collection("assets").stream():
+            info = snap.to_dict() or {}
+            if info.get("domain_id") == domain_id or info.get("root_domain") == fqdn:
+                assets.append(info)
+    except Exception:
+        pass
+    return assets
+
+
 async def run_passive_scan(
     db: Any,
     tenant_id: str,
     domain_id: str,
     actor: str = "system",
 ) -> Dict[str, Any]:
-    """Ejecuta enumeración 100% pasiva y persiste activos en tenants/{tenant_id}/assets."""
-    domain_ref = db.collection("tenants").document(tenant_id).collection("domains").document(domain_id)
+    """Ejecuta enumeración 100% pasiva, persiste activos y registra diff de perímetro."""
+    tenant_ref = db.collection("tenants").document(tenant_id)
+    domain_ref = tenant_ref.collection("domains").document(domain_id)
     domain_snap = domain_ref.get()
     if not domain_snap.exists:
         raise LookupError("DOMAIN_NOT_FOUND")
@@ -57,6 +72,7 @@ async def run_passive_scan(
     if not fqdn:
         raise ValueError("DOMAIN_MISSING_FQDN")
 
+    previous_assets = _load_domain_assets(tenant_ref, domain_id, fqdn)
     passive_result = await run_deep_passive_enumeration(fqdn)
 
     wc_map = passive_result.get("wildcard_dns_detected") or {}
@@ -70,8 +86,9 @@ async def run_passive_scan(
         + (passive_result.get("other_historical") or [])
     )
 
-    assets_col = db.collection("tenants").document(tenant_id).collection("assets")
+    assets_col = tenant_ref.collection("assets")
     saved_assets: List[Dict[str, Any]] = []
+    current_assets_for_diff: List[Dict[str, Any]] = []
     wildcard_count = 0
 
     for rec in all_records:
@@ -98,6 +115,7 @@ async def run_passive_scan(
             "last_seen_at": firestore.SERVER_TIMESTAMP,
         }
         assets_col.document(asset_id).set(asset_doc, merge=True)
+        current_assets_for_diff.append(asset_doc)
         saved_assets.append(
             {
                 "asset_id": asset_id,
@@ -106,6 +124,19 @@ async def run_passive_scan(
                 "is_wildcard": is_wc,
             }
         )
+
+    diff_events = compute_perimeter_diff(
+        previous_assets=previous_assets,
+        current_assets=current_assets_for_diff,
+        new_findings=[],
+    )
+    persist_perimeter_diff_events(
+        db=db,
+        tenant_id=tenant_id,
+        diff_events=diff_events,
+        actor=actor,
+        domain_id=domain_id,
+    )
 
     domain_ref.set({"last_passive_scan_at": firestore.SERVER_TIMESTAMP}, merge=True)
 
@@ -120,6 +151,7 @@ async def run_passive_scan(
             "fqdn": fqdn,
             "assets_discovered": len(saved_assets),
             "wildcard_assets": wildcard_count,
+            "diff_events_count": len(diff_events),
             "wildcard_dns_detected": wc_map,
         },
     )
@@ -132,6 +164,8 @@ async def run_passive_scan(
         "wildcard_dns_detected": wc_map,
         "assets_saved": len(saved_assets),
         "wildcard_assets_count": wildcard_count,
+        "diff_events_count": len(diff_events),
+        "diff_events": diff_events,
         "assets": saved_assets,
     }
 
@@ -162,6 +196,9 @@ async def run_active_readonly_scan(
     if not fqdn:
         raise ValueError("DOMAIN_MISSING_FQDN")
 
+    # Guardián Cero IA por tenant
+    tenant_ai_enabled = is_ai_allowed(db, tenant_id)
+
     # Recopilar todos los dominios raíz del tenant para evitar falsos positivos entre marcas propias
     tenant_root_domains_set: Set[str] = {fqdn}
     try:
@@ -175,23 +212,19 @@ async def run_active_readonly_scan(
     tenant_root_domains = sorted(tenant_root_domains_set)
 
     # Recopilar activos descubiertos de este dominio separando wildcards
+    previous_assets = _load_domain_assets(tenant_ref, domain_id, fqdn)
     non_wildcard_targets: List[str] = []
     skipped_wildcards: List[str] = []
-    try:
-        for a_snap in tenant_ref.collection("assets").stream():
-            a_info = a_snap.to_dict() or {}
-            if a_info.get("domain_id") != domain_id and a_info.get("root_domain") != fqdn:
-                continue
-            sub = (a_info.get("subdomain") or "").strip().lower().rstrip(".")
-            if not sub:
-                continue
-            if a_info.get("is_wildcard") is True:
-                skipped_wildcards.append(sub)
-                continue
-            if a_info.get("dns_active", True) and sub not in non_wildcard_targets:
-                non_wildcard_targets.append(sub)
-    except Exception:
-        pass
+
+    for a_info in previous_assets:
+        sub = (a_info.get("subdomain") or "").strip().lower().rstrip(".")
+        if not sub:
+            continue
+        if a_info.get("is_wildcard") is True:
+            skipped_wildcards.append(sub)
+            continue
+        if a_info.get("dns_active", True) and sub not in non_wildcard_targets:
+            non_wildcard_targets.append(sub)
 
     if fqdn not in non_wildcard_targets:
         non_wildcard_targets.insert(0, fqdn)
@@ -222,8 +255,12 @@ async def run_active_readonly_scan(
             continue
         sub = res["subdomain"]
         asset_id = _make_asset_id(sub)
-        for finding in res.get("findings") or []:
-            code = finding["code"]
+        for raw_finding in res.get("findings") or []:
+            enriched = build_deterministic_finding(
+                {**raw_finding, "subdomain": sub},
+                tenant_ai_enabled=tenant_ai_enabled,
+            )
+            code = enriched["code"]
             finding_id = f"{domain_id}__{asset_id}__{code.lower()}"
             finding_doc = {
                 "finding_id": finding_id,
@@ -231,9 +268,15 @@ async def run_active_readonly_scan(
                 "root_domain": fqdn,
                 "subdomain": sub,
                 "code": code,
-                "severity": finding["severity"],
-                "summary": finding.get("summary", ""),
-                "evidence": finding.get("evidence") or {},
+                "title": enriched["title"],
+                "severity": enriched["severity"],
+                "category": enriched["category"],
+                "deterministic_summary": enriched["deterministic_summary"],
+                "summary": enriched["summary"],
+                "remediation_steps": enriched["remediation_steps"],
+                "compliance_reference": enriched["compliance_reference"],
+                "evidence": enriched["evidence"],
+                "ai_generated": enriched["ai_generated"],
                 "status": "OPEN",
                 "detected_at": firestore.SERVER_TIMESTAMP,
             }
@@ -243,11 +286,48 @@ async def run_active_readonly_scan(
                     "finding_id": finding_id,
                     "subdomain": sub,
                     "code": code,
-                    "severity": finding["severity"],
-                    "summary": finding.get("summary", ""),
-                    "evidence": finding.get("evidence") or {},
+                    "title": enriched["title"],
+                    "severity": enriched["severity"],
+                    "category": enriched["category"],
+                    "deterministic_summary": enriched["deterministic_summary"],
+                    "remediation_steps": enriched["remediation_steps"],
+                    "compliance_reference": enriched["compliance_reference"],
+                    "evidence": enriched["evidence"],
+                    "ai_generated": enriched["ai_generated"],
                 }
             )
+
+    # Construir snapshot actual con postura SSL para evaluar Diff de SSL y hallazgos críticos/altos
+    current_assets_for_diff: List[Dict[str, Any]] = []
+    root_updated_in_list = False
+    for asset in previous_assets:
+        copy_asset = dict(asset)
+        if (copy_asset.get("subdomain") or "").strip().lower().rstrip(".") == fqdn:
+            copy_asset["ssl_certificate"] = ssl_posture if isinstance(ssl_posture, dict) else {}
+            root_updated_in_list = True
+        current_assets_for_diff.append(copy_asset)
+    if not root_updated_in_list:
+        current_assets_for_diff.append(
+            {
+                "subdomain": fqdn,
+                "dns_active": True,
+                "is_wildcard": False,
+                "ssl_certificate": ssl_posture if isinstance(ssl_posture, dict) else {},
+            }
+        )
+
+    diff_events = compute_perimeter_diff(
+        previous_assets=previous_assets,
+        current_assets=current_assets_for_diff,
+        new_findings=recorded_findings,
+    )
+    persist_perimeter_diff_events(
+        db=db,
+        tenant_id=tenant_id,
+        diff_events=diff_events,
+        actor=actor,
+        domain_id=domain_id,
+    )
 
     domain_ref.set({"last_active_scan_at": firestore.SERVER_TIMESTAMP}, merge=True)
 
@@ -260,9 +340,11 @@ async def run_active_readonly_scan(
         details={
             "domain_id": domain_id,
             "fqdn": fqdn,
+            "ai_enabled": tenant_ai_enabled,
             "checked_targets_count": len(non_wildcard_targets),
             "skipped_wildcard_count": len(skipped_wildcards),
             "findings_count": len(recorded_findings),
+            "diff_events_count": len(diff_events),
             "finding_codes": sorted(list({f["code"] for f in recorded_findings})),
         },
     )
@@ -271,9 +353,12 @@ async def run_active_readonly_scan(
         "mode": "ACTIVE_READONLY",
         "domain_id": domain_id,
         "fqdn": fqdn,
+        "ai_enabled": tenant_ai_enabled,
         "checked_targets_count": len(non_wildcard_targets),
         "skipped_wildcard_count": len(skipped_wildcards),
         "findings_count": len(recorded_findings),
+        "diff_events_count": len(diff_events),
+        "diff_events": diff_events,
         "findings": recorded_findings,
         "dns_posture": dns_posture,
         "ssl_certificate": ssl_posture,

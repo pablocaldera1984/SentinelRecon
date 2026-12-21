@@ -25,6 +25,7 @@ from core.report_ai import generate_executive_analysis
 from core.cti_notifier import generate_developer_advisory_with_gemini, dispatch_email_and_whatsapp_alert
 from core.firebase_client import get_firestore_client
 from core.security import UserContext, get_current_user_context, validate_security_settings
+from routers.dashboard import router as dashboard_router
 from routers.domains import router as domains_router
 from routers.scans import router as scans_router
 
@@ -72,6 +73,7 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 
+app.include_router(dashboard_router)
 app.include_router(domains_router)
 app.include_router(scans_router)
 
