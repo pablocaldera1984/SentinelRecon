@@ -13,7 +13,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import api
-from core.security import get_current_user_context
+from core.security import get_current_user_context, require_internal_api_key
 
 client = TestClient(api.app)
 
@@ -85,8 +85,11 @@ def test_only_explicit_public_get_endpoints_lack_auth_dependency():
             continue
 
         dep_calls = [dep.call for dep in route.dependant.dependencies]
-        assert get_current_user_context in dep_calls, (
-            f"El endpoint GET {route.path} no está protegido con get_current_user_context"
+        assert any(
+            call in (get_current_user_context, require_internal_api_key)
+            for call in dep_calls
+        ), (
+            f"El endpoint GET {route.path} no está protegido con get_current_user_context ni require_internal_api_key"
         )
 
 

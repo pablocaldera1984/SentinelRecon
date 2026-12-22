@@ -35,6 +35,7 @@ from core.security import (
 )
 from routers.dashboard import router as dashboard_router
 from routers.domains import router as domains_router
+from routers.internal import router as internal_router
 from routers.scans import router as scans_router
 
 DEFAULT_LOCAL_ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:8080"
@@ -83,6 +84,7 @@ async def add_security_headers(request: Request, call_next):
 
 app.include_router(dashboard_router)
 app.include_router(domains_router)
+app.include_router(internal_router)
 app.include_router(scans_router)
 
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"

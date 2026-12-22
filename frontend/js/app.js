@@ -243,7 +243,7 @@ function renderPortalHeader() {
 
   if (tenantEl) tenantEl.textContent = me.tenant_id;
   if (emailEl) emailEl.textContent = me.email || me.uid;
-  if (roleEl) roleEl.textContent = me.role || "viewer";
+  if (roleEl) roleEl.textContent = me.tenant_role || me.role || "viewer";
 
   if (me.ai_enabled === false) {
     if (aiBadge) {
@@ -535,6 +535,122 @@ async function loadAuditLogs() {
   renderAuditLogs();
 }
 
+function classifyAuditLogMeta(log) {
+  const action = String(log.action || "EVENT").toUpperCase();
+  const details = log && typeof log.details === "object" && log.details ? log.details : {};
+  const isDiff = log.type === "PERIMETER_DIFF";
+
+  let category = isDiff ? "DIFF" : "PORTAL";
+  if (action.startsWith("DOMAIN_")) {
+    category = "DOMAIN";
+  } else if (action.includes("SCAN")) {
+    category = "SCAN";
+  } else if (
+    action === "NEW_SUBDOMAIN" ||
+    action === "REMOVED_SUBDOMAIN" ||
+    action === "SSL_CHANGED" ||
+    action === "NEW_HIGH_RISK_FINDING"
+  ) {
+    category = "DIFF";
+  }
+
+  let severity = String(details.severity || "").toUpperCase();
+  if (!["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"].includes(severity)) {
+    if (action === "NEW_HIGH_RISK_FINDING") {
+      severity = "HIGH";
+    } else if (
+      action === "SSL_CHANGED" ||
+      action === "NEW_SUBDOMAIN" ||
+      action === "DOMAIN_DELETED" ||
+      action === "DOMAIN_VERIFICATION_FAILED"
+    ) {
+      severity = "MEDIUM";
+    } else if (action === "REMOVED_SUBDOMAIN") {
+      severity = "LOW";
+    } else {
+      severity = "INFO";
+    }
+  }
+
+  return { action, details, isDiff, category, severity };
+}
+
+function formatAuditLogSummary(log, meta) {
+  const { action, details, severity } = meta;
+  const fqdn = details.fqdn || details.domain_id || "dominio";
+  const subdomain = details.subdomain || details.fqdn || "activo";
+
+  switch (action) {
+    case "DOMAIN_CREATED":
+      return `Dominio ${fqdn} registrado en estado PENDING`;
+    case "DOMAIN_VERIFIED":
+      return `Propiedad verificada vía DNS TXT para ${fqdn} (escaneo activo habilitado)`;
+    case "DOMAIN_VERIFICATION_FAILED":
+      return `Verificación DNS TXT fallida para ${fqdn} (registro pendiente de propagación)`;
+    case "DOMAIN_DELETED":
+      return `Dominio ${fqdn} eliminado del inventario del tenant`;
+    case "PASSIVE_SCAN_COMPLETED": {
+      const assets = Number(details.assets_discovered || 0);
+      const diffs = Number(details.diff_events_count || 0);
+      return `Escaneo pasivo completado en ${fqdn}: ${assets} activo(s) descubierto(s) y ${diffs} cambio(s)`;
+    }
+    case "ACTIVE_READONLY_SCAN_COMPLETED": {
+      const findings = Number(details.findings_count || 0);
+      const targets = Number(details.checked_targets_count || 0);
+      return `Escaneo activo completado en ${fqdn}: ${findings} hallazgo(s) detectado(s) en ${targets} activo(s)`;
+    }
+    case "NEW_SUBDOMAIN":
+      return `Nuevo subdominio detectado: ${subdomain}`;
+    case "REMOVED_SUBDOMAIN":
+      return `Subdominio retirado o sin resolución DNS: ${subdomain}`;
+    case "SSL_CHANGED":
+      return `Cambio detectado en certificado SSL/TLS de ${subdomain}`;
+    case "NEW_HIGH_RISK_FINDING": {
+      const label = details.title || details.code || "Hallazgo de riesgo";
+      return `Nuevo hallazgo ${severity} en ${subdomain}: ${label}`;
+    }
+    default:
+      return `Evento ${action} registrado${details.fqdn || details.subdomain ? ` en ${details.fqdn || details.subdomain}` : ""}`;
+  }
+}
+
+function renderAuditKeyDetails(log, meta) {
+  const { details } = meta;
+  const chips = [];
+
+  chips.push({ label: "Actor", value: log.actor || "system" });
+  if (details.fqdn) chips.push({ label: "Dominio", value: details.fqdn });
+  if (details.subdomain && details.subdomain !== details.fqdn) {
+    chips.push({ label: "Activo", value: details.subdomain });
+  }
+  if (details.code) chips.push({ label: "Código", value: details.code });
+  if (details.assets_discovered !== undefined) {
+    chips.push({ label: "Activos", value: String(details.assets_discovered) });
+  }
+  if (details.checked_targets_count !== undefined) {
+    chips.push({ label: "Objetivos", value: String(details.checked_targets_count) });
+  }
+  if (details.findings_count !== undefined) {
+    chips.push({ label: "Hallazgos", value: String(details.findings_count) });
+  }
+  if (details.skipped_wildcard_count !== undefined && Number(details.skipped_wildcard_count) > 0) {
+    chips.push({ label: "Wildcards omitidos", value: String(details.skipped_wildcard_count) });
+  }
+  if (details.diff_events_count !== undefined) {
+    chips.push({ label: "Cambios", value: String(details.diff_events_count) });
+  }
+
+  return chips
+    .map(
+      (chip) =>
+        `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[11px] text-slate-300">` +
+        `<span class="text-slate-500">${escapeHtml(chip.label)}:</span> ` +
+        `<span class="font-medium text-slate-200">${escapeHtml(chip.value)}</span>` +
+        `</span>`
+    )
+    .join("");
+}
+
 function renderAuditLogs() {
   const container = document.getElementById("audit-timeline-container");
   if (!container) return;
@@ -549,28 +665,65 @@ function renderAuditLogs() {
     return;
   }
 
+  const severityBadgeMap = {
+    CRITICAL: "bg-red-500/20 border-red-500/50 text-red-200",
+    HIGH: "bg-amber-500/20 border-amber-500/50 text-amber-200",
+    MEDIUM: "bg-amber-500/15 border-amber-500/35 text-amber-300",
+    LOW: "bg-slate-800 border-slate-700 text-slate-300",
+    INFO: "bg-cyan-500/15 border-cyan-500/35 text-cyan-200",
+  };
+
+  const categoryBadgeMap = {
+    DOMAIN: "bg-emerald-500/15 border-emerald-500/35 text-emerald-300",
+    SCAN: "bg-cyan-500/15 border-cyan-500/35 text-cyan-300",
+    DIFF: "bg-amber-500/15 border-amber-500/35 text-amber-300",
+    PORTAL: "bg-emerald-500/15 border-emerald-500/35 text-emerald-300",
+  };
+
   container.innerHTML = rows
     .map((log) => {
-      const isDiff = log.type === "PERIMETER_DIFF";
-      const typeBadge = isDiff
+      const meta = classifyAuditLogMeta(log);
+      const summaryText = formatAuditLogSummary(log, meta);
+      const keyDetailsHtml = renderAuditKeyDetails(log, meta);
+      const safePrettyJson = escapeHtml(JSON.stringify(meta.details, null, 2));
+      const dotColor =
+        meta.severity === "CRITICAL"
+          ? "bg-red-400"
+          : meta.severity === "HIGH"
+          ? "bg-amber-400"
+          : meta.isDiff
+          ? "bg-cyan-400"
+          : "bg-emerald-400";
+
+      const originBadge = meta.isDiff
         ? `<span class="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold">PERIMETER_DIFF</span>`
         : `<span class="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold">PORTAL_ACTION</span>`;
-      const dotColor = isDiff ? "bg-cyan-400" : "bg-emerald-400";
-      const detailsPreview = log.details ? escapeHtml(JSON.stringify(log.details)) : "";
+
+      const sevBadge = `<span class="px-2 py-0.5 rounded-md border text-[10px] font-bold ${severityBadgeMap[meta.severity] || severityBadgeMap.INFO}">${escapeHtml(meta.severity)}</span>`;
+      const catBadge = `<span class="px-2 py-0.5 rounded-md border text-[10px] font-semibold ${categoryBadgeMap[meta.category] || categoryBadgeMap.PORTAL}">${escapeHtml(meta.category)}</span>`;
 
       return `
         <div class="relative pl-6 pb-3 border-l border-slate-800 last:pb-0">
-          <span class="absolute -left-1.5 top-1.5 w-3 h-3 rounded-full ${dotColor} ring-4 ring-slate-950"></span>
-          <div class="rounded-lg bg-slate-950/60 border border-slate-800 p-3.5">
+          <span class="absolute -left-1.5 top-2 w-3 h-3 rounded-full ${dotColor} ring-4 ring-slate-950"></span>
+          <div class="rounded-xl bg-slate-950/65 border border-slate-800/90 p-4 hover:border-slate-700 transition">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2">
-                ${typeBadge}
-                <span class="text-xs font-bold font-mono text-white">${escapeHtml(log.action || "EVENT")}</span>
+              <div class="flex flex-wrap items-center gap-1.5">
+                ${sevBadge}
+                ${catBadge}
+                ${originBadge}
               </div>
-              <span class="text-[11px] text-slate-400">${escapeHtml(formatIsoDate(log.timestamp))}</span>
+              <span class="text-[11px] font-medium text-slate-400">${escapeHtml(formatIsoDate(log.timestamp))}</span>
             </div>
-            <p class="text-xs text-slate-400 mt-1">Actor: <span class="text-slate-200">${escapeHtml(log.actor || "system")}</span></p>
-            ${detailsPreview ? `<p class="text-[11px] font-mono text-slate-400 mt-1.5 break-all">${detailsPreview}</p>` : ""}
+            <p class="text-sm font-semibold text-white mt-2 leading-snug">${escapeHtml(summaryText)}</p>
+            <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+              ${keyDetailsHtml}
+            </div>
+            <details class="audit-json-details mt-3">
+              <summary class="cursor-pointer select-none text-[11px] font-medium text-slate-400 hover:text-cyan-300 inline-flex items-center gap-1.5 transition">
+                <span>▸ Ver JSON técnico</span>
+              </summary>
+              <pre class="mt-2 p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-words">${safePrettyJson}</pre>
+            </details>
           </div>
         </div>`;
     })

@@ -17,7 +17,8 @@ class UserContext(BaseModel):
     uid: str
     email: str
     tenant_id: str
-    role: str
+    tenant_role: str
+    role: str = "viewer"
 
 
 def _is_production() -> bool:
@@ -101,13 +102,18 @@ def get_current_user_context(
         )
 
     email = str(decoded.get("email") or "").strip()
-    role = str(decoded.get("role") or "viewer").strip()
+    raw_tenant_role = decoded.get("tenant_role")
+    if isinstance(raw_tenant_role, str) and raw_tenant_role.strip():
+        resolved_role = raw_tenant_role.strip()
+    else:
+        resolved_role = str(decoded.get("role") or "viewer").strip()
 
     return UserContext(
         uid=uid,
         email=email,
         tenant_id=tenant_id.strip(),
-        role=role,
+        tenant_role=resolved_role,
+        role=resolved_role,
     )
 
 
@@ -145,3 +151,27 @@ def require_legacy_endpoint_access(
         return get_current_user_context(credentials)
 
     return None
+
+
+def require_internal_api_key(
+    x_internal_api_key: Optional[str] = Header(default=None, alias="X-Internal-API-Key"),
+) -> bool:
+    """Exige estrictamente header X-Internal-API-Key validado con secrets.compare_digest."""
+    validate_security_settings()
+
+    if not x_internal_api_key or not x_internal_api_key.strip():
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="INTERNAL_API_KEY_REQUIRED",
+        )
+
+    expected_internal_key = os.getenv("INTERNAL_API_KEY", "").strip()
+    if not expected_internal_key or not secrets.compare_digest(
+        x_internal_api_key.strip(), expected_internal_key
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="INVALID_INTERNAL_API_KEY",
+        )
+
+    return True

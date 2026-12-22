@@ -10,8 +10,8 @@ def _normalize_subdomain(asset: Dict[str, Any]) -> str:
     return str(asset.get("subdomain") or "").strip().lower().rstrip(".")
 
 
-def _extract_ssl_signature(asset: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
-    """Extrae (expiry, issuer) desde campos SSL anidados o planos del activo."""
+def _extract_ssl_signature(asset: Dict[str, Any]) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Extrae (expiry, issuer, cert_type) desde campos SSL anidados o planos del activo."""
     ssl_obj = asset.get("ssl_certificate") if isinstance(asset.get("ssl_certificate"), dict) else {}
 
     expiry = (
@@ -19,6 +19,7 @@ def _extract_ssl_signature(asset: Dict[str, Any]) -> Tuple[Optional[str], Option
         or ssl_obj.get("not_after")
         or ssl_obj.get("expiry_date")
         or ssl_obj.get("expires_at")
+        or asset.get("ssl_valid_until")
         or asset.get("ssl_expiry")
         or asset.get("ssl_not_after")
         or asset.get("cert_expiry")
@@ -29,10 +30,12 @@ def _extract_ssl_signature(asset: Dict[str, Any]) -> Tuple[Optional[str], Option
         or asset.get("ssl_issuer")
         or asset.get("cert_issuer")
     )
+    cert_type = ssl_obj.get("cert_type") or asset.get("ssl_cert_type")
 
     norm_expiry = str(expiry).strip() if expiry not in (None, "") else None
     norm_issuer = str(issuer).strip() if issuer not in (None, "") else None
-    return norm_expiry, norm_issuer
+    norm_type = str(cert_type).strip().upper() if cert_type not in (None, "") else None
+    return norm_expiry, norm_issuer, norm_type
 
 
 def compute_perimeter_diff(
@@ -112,15 +115,16 @@ def compute_perimeter_diff(
                 }
             )
 
-    # 3. SSL_CHANGED (cambio en fecha de expiración o emisor SSL/wildcard)
+    # 3. SSL_CHANGED (cambio en fecha de expiración, emisor o tipo Wildcard/Individual)
     for sub in sorted(set(prev_map.keys()).intersection(curr_map.keys())):
-        prev_expiry, prev_issuer = _extract_ssl_signature(prev_map[sub])
-        curr_expiry, curr_issuer = _extract_ssl_signature(curr_map[sub])
+        prev_expiry, prev_issuer, prev_type = _extract_ssl_signature(prev_map[sub])
+        curr_expiry, curr_issuer, curr_type = _extract_ssl_signature(curr_map[sub])
 
         expiry_changed = bool(prev_expiry and curr_expiry and prev_expiry != curr_expiry)
         issuer_changed = bool(prev_issuer and curr_issuer and prev_issuer != curr_issuer)
+        type_changed = bool(prev_type and curr_type and prev_type != curr_type)
 
-        if expiry_changed or issuer_changed:
+        if expiry_changed or issuer_changed or type_changed:
             events.append(
                 {
                     "event_type": "SSL_CHANGED",
@@ -130,8 +134,17 @@ def compute_perimeter_diff(
                         "subdomain": sub,
                         "expiry_changed": expiry_changed,
                         "issuer_changed": issuer_changed,
-                        "previous_ssl": {"expiry": prev_expiry, "issuer": prev_issuer},
-                        "current_ssl": {"expiry": curr_expiry, "issuer": curr_issuer},
+                        "cert_type_changed": type_changed,
+                        "previous_ssl": {
+                            "expiry": prev_expiry,
+                            "issuer": prev_issuer,
+                            "cert_type": prev_type,
+                        },
+                        "current_ssl": {
+                            "expiry": curr_expiry,
+                            "issuer": curr_issuer,
+                            "cert_type": curr_type,
+                        },
                     },
                     "detected_at": detected_at,
                 }

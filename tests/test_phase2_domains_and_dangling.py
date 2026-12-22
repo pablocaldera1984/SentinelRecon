@@ -429,6 +429,7 @@ def test_passive_and_active_orchestration_persists_assets_findings_and_perimeter
          patch("services.orchestrator.run_deep_passive_enumeration", new_callable=AsyncMock, return_value=fake_passive_output), \
          patch("services.orchestrator.scan_dns_email", new_callable=AsyncMock, return_value={"spf": {"status": "HARDFAIL"}}), \
          patch("services.orchestrator.get_ssl_certificate_info", return_value={"has_ssl": True}), \
+         patch("services.orchestrator.run_active_checks_suite", new_callable=AsyncMock, return_value={"email_dns": {}, "rdap": {}, "ports": {}, "ssl_by_subdomain": {}, "http_headers_by_subdomain": {}, "raw_findings": []}), \
          patch("services.orchestrator.check_dangling_ip", side_effect=fake_dangling) as mock_check:
         passive_resp = client.post("/api/v1/scans/ejemplo_cl/passive", headers=_auth_headers())
         assert passive_resp.status_code == 200

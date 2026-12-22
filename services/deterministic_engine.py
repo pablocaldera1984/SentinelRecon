@@ -100,14 +100,21 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
             ),
         }
 
-    if c in ("SSL_EXPIRED", "SSL_INVALID"):
+    if c in ("SSL_EXPIRED", "SSL_INVALID", "SSL_EXPIRING_CRITICAL"):
+        is_expiring = c == "SSL_EXPIRING_CRITICAL"
+        days_left = evidence.get("days_remaining")
+        cert_type = evidence.get("cert_type") or "SSL/TLS"
         return {
-            "title": "Certificado SSL/TLS Expirado o Inválido",
+            "title": (
+                f"Certificado SSL/TLS Próximo a Vencer ({days_left} días)"
+                if is_expiring and days_left is not None
+                else "Certificado SSL/TLS Expirado o Inválido"
+            ),
             "severity": "CRITICAL",
             "category": "SSL_TLS",
             "deterministic_summary": (
-                f"El activo '{target}' presenta un certificado SSL/TLS vencido o inválido, degradando "
-                f"la confidencialidad en tránsito y provocando bloqueos en navegadores."
+                raw_finding.get("summary")
+                or f"El activo '{target}' presenta un certificado {cert_type} vencido o a menos de 15 días de expirar."
             ),
             "remediation_steps": [
                 f"Renovar e instalar inmediatamente un certificado TLS válido para '{target}'.",
@@ -123,11 +130,16 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
     if c in ("SSL_DEPRECATED_TLS", "SSL_EXPIRING_SOON", "SSL_CHANGED"):
         sev_map = {
             "SSL_DEPRECATED_TLS": "HIGH",
-            "SSL_EXPIRING_SOON": "MEDIUM",
+            "SSL_EXPIRING_SOON": "HIGH",
             "SSL_CHANGED": "INFO",
         }
+        title_map = {
+            "SSL_DEPRECATED_TLS": "Protocolo TLS Obsoleto (< TLSv1.2)",
+            "SSL_EXPIRING_SOON": "Certificado SSL/TLS Vence en <= 30 Días",
+            "SSL_CHANGED": "Cambio Detectado en Certificado SSL/TLS",
+        }
         return {
-            "title": f"Evento de Postura Criptográfica TLS ({c})",
+            "title": title_map[c],
             "severity": sev_map[c],
             "category": "SSL_TLS",
             "deterministic_summary": (
@@ -136,7 +148,7 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
             ),
             "remediation_steps": [
                 f"Inspeccionar el certificado TLS y protocolos habilitados en '{target}' (exigir TLS 1.2+ / TLS 1.3).",
-                "Validar que el emisor y fecha de expiración correspondan a una emisión autorizada.",
+                "Planificar la renovación anticipada y validar que el emisor corresponda a una emisión autorizada.",
             ],
             "compliance_reference": (
                 "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes) "
@@ -144,40 +156,128 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
             ),
         }
 
-    if c in ("DMARC_MISSING", "SPF_MISSING", "SPF_PERMISSIVE", "DNS_RBL_LISTED"):
-        sev = "HIGH" if c in ("DMARC_MISSING", "SPF_MISSING", "DNS_RBL_LISTED") else "MEDIUM"
+    if c in ("HTTP_SECURITY_HEADERS_MISSING", "HTTP_SERVER_BANNER_EXPOSED"):
+        is_headers = c == "HTTP_SECURITY_HEADERS_MISSING"
+        missing = ", ".join(evidence.get("missing_headers") or [])
+        banners = ", ".join(f"{k}: {v}" for k, v in (evidence.get("exposed_banners") or {}).items())
         return {
-            "title": f"Exposición de Seguridad DNS / Correo ({c})",
-            "severity": sev,
-            "category": "DNS_EXPOSURE",
+            "title": (
+                "Cabeceras de Seguridad HTTP Ausentes"
+                if is_headers
+                else "Fuga de Versión en Cabeceras HTTP (Server / X-Powered-By)"
+            ),
+            "severity": _normalize_severity(raw_finding.get("severity"), default="MEDIUM" if is_headers else "LOW"),
+            "category": "SSL_TLS",
             "deterministic_summary": (
                 raw_finding.get("summary")
-                or f"El dominio '{target}' presenta una debilidad de higiene DNS/correo ({c}) que incrementa el riesgo de suplantación (BEC)."
+                or (
+                    f"El activo '{target}' no envía cabeceras críticas de endurecimiento web ({missing})."
+                    if is_headers
+                    else f"El activo '{target}' expone versiones de software en cabeceras HTTP ({banners})."
+                )
             ),
-            "remediation_steps": [
-                f"Revisar los registros TXT SPF y _dmarc.{target} en el panel DNS autoritativo.",
-                "Aplicar política SPF restrictiva (-all) y DMARC con aplicación progresiva (quarantine/reject).",
-            ],
+            "remediation_steps": (
+                [
+                    f"Configurar en el servidor web o CDN de '{target}' las cabeceras ausentes ({missing or 'HSTS, CSP, X-Frame-Options'}).",
+                    "Validar que no afecte recursos legítimos en staging antes de aplicar en producción.",
+                ]
+                if is_headers
+                else [
+                    f"Ocultar versiones exactas del servidor en '{target}' (ej. 'server_tokens off;' en Nginx o deshabilitar 'X-Powered-By').",
+                    "Verificar la respuesta HTTP con curl -I para confirmar la supresión de banners.",
+                ]
+            ),
             "compliance_reference": (
-                "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes) — Prevención de suplantación corporativa."
+                "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes) y OWASP Secure Headers Best Practices."
             ),
         }
 
-    if any(k in c for k in ("PORT", "RDP", "SMB", "SSH", "SHADOW_AI")):
+    if c in (
+        "DMARC_MISSING",
+        "DMARC_POLICY_NONE",
+        "SPF_MISSING",
+        "SPF_PERMISSIVE",
+        "CAA_MISSING",
+        "DNSSEC_DISABLED",
+        "DNS_RBL_LISTED",
+        "DOMAIN_EXPIRING_HIGH",
+        "DOMAIN_EXPIRING_MEDIUM",
+    ):
+        dns_meta = {
+            "SPF_MISSING": ("Registro SPF Ausente (Riesgo de Spoofing)", "HIGH"),
+            "SPF_PERMISSIVE": ("Registro SPF Permisivo (+all)", "HIGH"),
+            "DMARC_MISSING": ("Registro DMARC Ausente (Riesgo de Phishing/BEC)", "HIGH"),
+            "DMARC_POLICY_NONE": ("Política DMARC en Modo Monitoreo (p=none)", "MEDIUM"),
+            "CAA_MISSING": ("Registros CAA No Configurados", "LOW"),
+            "DNSSEC_DISABLED": ("DNSSEC Deshabilitado en la Zona DNS", "LOW"),
+            "DNS_RBL_LISTED": ("IP de Correo Listada en RBL de Spam", "HIGH"),
+            "DOMAIN_EXPIRING_HIGH": ("Vencimiento Inminente de Dominio (<= 30 días)", "HIGH"),
+            "DOMAIN_EXPIRING_MEDIUM": ("Renovación Próxima de Dominio (<= 60 días)", "MEDIUM"),
+        }
+        title_dns, default_sev = dns_meta[c]
+        remediation_dns = (
+            [
+                f"Renovar inmediatamente el registro del dominio '{target}' en su registrador oficial y activar auto-renovación.",
+                "Habilitar bloqueo contra transferencia (Registrar Lock) para prevenir secuestro del dominio.",
+            ]
+            if c.startswith("DOMAIN_EXPIRING_")
+            else [
+                f"Revisar y endurecer la zona DNS autoritativa de '{target}' (SPF '-all', DMARC 'p=quarantine'/'p=reject', CAA y DNSSEC).",
+                "Validar la propagación DNS y monitorear reportes agregados DMARC (rua) antes de endurecer políticas.",
+            ]
+        )
         return {
-            "title": raw_finding.get("title") or f"Exposición de Servicio o Puerto Crítico ({c})",
-            "severity": _normalize_severity(raw_finding.get("severity"), default="HIGH"),
+            "title": title_dns,
+            "severity": _normalize_severity(raw_finding.get("severity"), default=default_sev),
+            "category": "DNS_EXPOSURE",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or f"El dominio '{target}' presenta una debilidad de higiene DNS/correo ({c}) que incrementa el riesgo de suplantación."
+            ),
+            "remediation_steps": remediation_dns,
+            "compliance_reference": (
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) — Prevención de suplantación y disponibilidad."
+            ),
+        }
+
+    if c in ("CRITICAL_DB_PORT_EXPOSED", "SSH_PORT_EXPOSED") or any(k in c for k in ("PORT", "RDP", "SMB", "SSH", "SHADOW_AI")):
+        port_num = evidence.get("port")
+        service_name = evidence.get("service") or "Servicio Crítico"
+        ip_addr = evidence.get("ip") or target
+        is_db = c == "CRITICAL_DB_PORT_EXPOSED"
+        return {
+            "title": (
+                f"Base de Datos Expuesta a Internet ({service_name} — Puerto {port_num}/TCP)"
+                if is_db
+                else (
+                    f"Servicio SSH Expuesto Públicamente (Puerto 22/TCP en {ip_addr})"
+                    if c == "SSH_PORT_EXPOSED"
+                    else (raw_finding.get("title") or f"Exposición de Servicio o Puerto Crítico ({c})")
+                )
+            ),
+            "severity": _normalize_severity(
+                raw_finding.get("severity"),
+                default="CRITICAL" if is_db else "HIGH",
+            ),
             "category": "PORT_EXPOSURE",
             "deterministic_summary": (
                 raw_finding.get("summary")
-                or f"Se detectó exposición de puertos administrativos o servicios sensibles en '{target}'."
+                or f"Se detectó exposición pública del servicio {service_name} en '{target}'."
             ),
-            "remediation_steps": [
-                f"Restringir el acceso a puertos administrativos en '{target}' mediante firewall / listas de control de acceso (ACL) o VPN.",
-                "Deshabilitar servicios no requeridos en el perímetro público.",
-            ],
+            "remediation_steps": (
+                [
+                    f"Bloquear inmediatamente el puerto {port_num}/TCP en el firewall / Security Group de '{ip_addr}' para orígenes 0.0.0.0/0.",
+                    "Restringir el acceso a la base de datos exclusivamente a red privada/VPC o túnel VPN.",
+                    "Rotar credenciales expuestas y auditar logs de acceso recientes.",
+                ]
+                if is_db
+                else [
+                    f"Restringir el acceso al puerto {port_num or 22}/TCP en '{ip_addr}' mediante listas de IPs autorizadas (bastion/VPN).",
+                    "Exigir autenticación por llave criptográfica y deshabilitar login con contraseña/root.",
+                ]
+            ),
             "compliance_reference": (
-                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes)."
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) y Ley N° 21.719."
             ),
         }
 

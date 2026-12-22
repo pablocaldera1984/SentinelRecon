@@ -20,13 +20,13 @@ def bootstrap_tenant(
     tenant_id: str,
     name: str,
     email: str,
-    role: str = "admin",
+    tenant_role: str = "admin",
     ai_enabled: bool = False,
 ) -> Dict[str, Any]:
     clean_tenant_id = tenant_id.strip()
     clean_name = name.strip()
     clean_email = email.strip().lower()
-    clean_role = role.strip()
+    clean_tenant_role = tenant_role.strip()
 
     if not clean_tenant_id or "/" in clean_tenant_id:
         raise ValueError("tenant_id inválido: no puede estar vacío ni contener '/'.")
@@ -34,6 +34,8 @@ def bootstrap_tenant(
         raise ValueError("name no puede estar vacío.")
     if not clean_email or "@" not in clean_email:
         raise ValueError("email inválido.")
+    if not clean_tenant_role:
+        raise ValueError("tenant_role no puede estar vacío.")
 
     db = get_firestore_client()
 
@@ -48,7 +50,7 @@ def bootstrap_tenant(
     user = auth.get_user_by_email(clean_email)
     claims = {
         "tenant_id": clean_tenant_id,
-        "role": clean_role,
+        "tenant_role": clean_tenant_role,
     }
     auth.set_custom_user_claims(user.uid, claims)
 
@@ -69,7 +71,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--tenant-id", required=True, help="Identificador único del tenant (ej. agencia_piloto)")
     parser.add_argument("--name", required=True, help="Nombre de la organización/tenant")
     parser.add_argument("--email", required=True, help="Correo del usuario registrado en Firebase Auth")
-    parser.add_argument("--role", default="admin", help="Rol del usuario en Custom Claims (default: admin)")
+    parser.add_argument(
+        "--tenant-role",
+        "--role",
+        dest="tenant_role",
+        default="admin",
+        help="Rol del usuario en SentinelRecon asignado al claim tenant_role (default: admin)",
+    )
     parser.add_argument(
         "--ai-enabled",
         action="store_true",
@@ -87,7 +95,7 @@ def main() -> int:
             tenant_id=args.tenant_id,
             name=args.name,
             email=args.email,
-            role=args.role,
+            tenant_role=args.tenant_role,
             ai_enabled=args.ai_enabled,
         )
     except auth.UserNotFoundError:

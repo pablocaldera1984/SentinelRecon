@@ -1,26 +1,147 @@
 rules_version = '2';
-
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Aislamiento multi-tenant estricto con 2FA (TOTP) obligatorio.
-    // Toda escritura/mutación debe ejecutarse exclusivamente vía FastAPI auditado.
+
+    // Helper: Validar si el usuario es Administrador Master (basado en Email verificado o Custom Claim)
+    function esAdmin() {
+      return request.auth != null
+        && request.auth.token.email_verified == true
+        && (
+          request.auth.token.email == "pablocaldera1984@gmail.com" ||
+          request.auth.token.rol == "admin"
+        );
+    }
+
+    // Helper: Distinguir usuarios internos de Command Center (con ficha en /usuarios) de usuarios externos de SentinelRecon
+    function esUsuarioCommandCenter() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/usuarios/$(request.auth.uid));
+    }
+
+    // Helper: Obtener la empresa vinculada al usuario autenticado (desde su ficha en /usuarios)
+    function obtenerEmpresaUsuario() {
+      return get(/databases/$(database)/documents/usuarios/$(request.auth.uid)).data.empresa_id;
+    }
+
+    // 1. REGLA MAESTRA ADMINISTRADOR (Acceso total e irrestricto para soporte técnico master)
+    match /{document=**} {
+      allow read, write: if esAdmin();
+    }
+
+    // 2. IDENTIDAD Y PERFIL (Protegido contra elevación de privilegios)
+    match /usuarios/{userId} {
+      // El supervisor solo lee su propia ficha. Escritura denegada para evitar auto-escalamiento de planes o roles.
+      allow read: if request.auth != null && request.auth.uid == userId;
+    }
+
+    match /contactos/{docId} {
+      // HARDENING: Evitar fugas de datos entre inquilinos. Solo lee si pertenece a la misma empresa.
+      allow read: if request.auth != null && (
+        esAdmin() || obtenerEmpresaUsuario() == resource.data.empresa
+      );
+    }
+
+    // 3. TELEMETRÍA DE FLOTA (Aislamiento Multi-Inquilino Estricto bajo estándar OWASP ASVS)
+    match /auditoria_sandbox/{document} {
+      allow read: if request.auth != null && (
+        esAdmin() || obtenerEmpresaUsuario() == resource.data.cliente.empresa
+      );
+      // Escritura restringida únicamente al Administrador. El SDK Admin de Cloud Run la omite con sus credenciales.
+      allow write: if esAdmin();
+    }
+
+    match /auditoria_global/{document} {
+      allow read: if request.auth != null && (
+        esAdmin() || obtenerEmpresaUsuario() == resource.data.cliente.empresa
+      );
+      allow write: if esAdmin();
+    }
+
+    match /inventario_global/{document} {
+      allow read: if request.auth != null && (
+        esAdmin() || obtenerEmpresaUsuario() == resource.data.id_empresa
+      );
+    }
+
+    // 4. CONFIGURACIÓN Y POLÍTICAS POR EMPRESA
+    match /config_empresas/{empresaId} {
+      allow read: if request.auth != null && (
+        esAdmin() || obtenerEmpresaUsuario() == empresaId
+      );
+      allow write: if esAdmin();
+    }
+
+    // 5. MÓDULOS DE SOPORTE, CHATOPS Y GOBERNANZA HITL
+    match /tickets_soporte/{document} {
+      // HARDENING: Bloquea usuarios externos de SentinelRecon y valida coincidencia de empresa_id si existe
+      allow read: if esAdmin() || (
+        esUsuarioCommandCenter()
+        && obtenerEmpresaUsuario() != null
+        && (!('empresa_id' in resource.data) || resource.data.empresa_id == obtenerEmpresaUsuario())
+      );
+      allow create: if esAdmin() || (
+        esUsuarioCommandCenter()
+        && obtenerEmpresaUsuario() != null
+        && (!('empresa_id' in request.resource.data) || request.resource.data.empresa_id == obtenerEmpresaUsuario())
+      );
+      allow update: if esAdmin() || (
+        esUsuarioCommandCenter()
+        && obtenerEmpresaUsuario() != null
+        && (!('empresa_id' in resource.data) || resource.data.empresa_id == obtenerEmpresaUsuario())
+        && (!('empresa_id' in request.resource.data) || request.resource.data.empresa_id == obtenerEmpresaUsuario())
+      );
+      allow delete: if esAdmin() || (
+        esUsuarioCommandCenter()
+        && obtenerEmpresaUsuario() != null
+        && (!('empresa_id' in resource.data) || resource.data.empresa_id == obtenerEmpresaUsuario())
+      );
+    }
+
+    match /tickets_hitl/{ticketId} {
+      // HARDENING: Asegurar trazabilidad multi-inquilino de solicitudes de contención OOB
+      allow read: if request.auth != null && (
+        esAdmin() || obtenerEmpresaUsuario() == resource.data.empresa_id
+      );
+      allow write: if esAdmin(); // El encolamiento y cierre lo asume estrictamente el servidor
+    }
+
+    match /mensajes_admin/{document} {
+      // HARDENING: Restringido a administradores y usuarios internos de Command Center
+      allow read: if esAdmin() || esUsuarioCommandCenter();
+    }
+
+    // 6. LICENCIAMIENTO / VOUCHERS (Acceso público seguro a validación individual)
+    match /vouchers/{voucherId} {
+      // Permite consultar un voucher individual si tienes el código (acceso.html)
+      allow get: if true;
+
+      // Solo el administrador master puede listar/recorrer la lista completa de vouchers
+      allow list: if esAdmin();
+
+      // Permite quemar el voucher (cambiar 'usada' a true), o control total al Admin
+      allow update: if esAdmin() || (
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['usada']) &&
+        resource.data.usada == false &&
+        request.resource.data.usada == true
+      );
+
+      // Solo el Admin puede fabricar lotes o eliminar
+      allow create, delete: if esAdmin();
+    }
+
+    // 7. SENTINELRECON EASM MULTI-TENANT (Aislamiento Estricto + 2FA TOTP Obligatorio)
     match /tenants/{tenantId} {
       allow read: if request.auth != null
         && request.auth.token.tenant_id == tenantId
         && request.auth.token.firebase.sign_in_second_factor != null;
-      allow write: if false;
+      allow write: if false; // Toda mutación pasa obligatoriamente por FastAPI para quedar en audit_logs
     }
 
     match /tenants/{tenantId}/{document=**} {
       allow read: if request.auth != null
         && request.auth.token.tenant_id == tenantId
         && request.auth.token.firebase.sign_in_second_factor != null;
-      allow write: if false;
-    }
-
-    // Denegar todo por defecto (fail-closed)
-    match /{document=**} {
-      allow read, write: if false;
+      allow write: if false; // Toda mutación pasa obligatoriamente por FastAPI para quedar en audit_logs
     }
   }
 }
