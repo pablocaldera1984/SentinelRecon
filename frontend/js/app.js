@@ -13,6 +13,28 @@ import {
   subscribeAuthState,
 } from "/portal/static/js/auth.js";
 
+const STATIC_EGRESS_IP = "136.113.160.136";
+const GAUGE_CIRCUMFERENCE = 2 * Math.PI * 56; // r=56 -> ~351.86
+
+const TAB_HEADER_META = {
+  summary: {
+    title: "Resumen",
+    subtitle: "Postura determinista, distribución de severidad y actividad reciente del perímetro",
+  },
+  domains: {
+    title: "Dominios",
+    subtitle: "Autoservicio de verificación DNS TXT y control de escaneos pasivos / activos",
+  },
+  findings: {
+    title: "Hallazgos y Activos",
+    subtitle: "Alertas deterministas priorizadas e inventario de subdominios descubiertos",
+  },
+  audit: {
+    title: "Audit Log",
+    subtitle: "Historial cronológico inmutable de cambios del perímetro y acciones del portal",
+  },
+};
+
 const state = {
   me: null,
   activeTab: "summary",
@@ -72,20 +94,30 @@ function showToast(message, variant = "info") {
   if (!container) return;
 
   const palette = {
-    success: "bg-emerald-950/95 border-emerald-500/50 text-emerald-200",
-    error: "bg-red-950/95 border-red-500/50 text-red-200",
-    warning: "bg-amber-950/95 border-amber-500/50 text-amber-200",
-    info: "bg-slate-900/95 border-cyan-500/50 text-cyan-100",
+    success: "bg-obsidian-800 border-emerald-500/35 text-emerald-200",
+    error: "bg-obsidian-800 border-rose-500/35 text-rose-200",
+    warning: "bg-obsidian-800 border-amber-500/35 text-amber-200",
+    info: "bg-obsidian-800 border-white/[0.14] text-slate-100",
   };
 
   const toast = document.createElement("div");
-  toast.className = `rounded-xl border px-4 py-3 text-xs font-medium shadow-2xl backdrop-blur ${palette[variant] || palette.info}`;
+  toast.className = `rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-2xl ${palette[variant] || palette.info}`;
   toast.textContent = message;
   container.appendChild(toast);
 
   window.setTimeout(() => {
     toast.remove();
-  }, 4200);
+  }, 3800);
+}
+
+function flashCopyFeedback(button, originalLabel, copiedLabel = "Copiado ✓") {
+  if (!button) return;
+  button.textContent = copiedLabel;
+  button.classList.add("text-emerald-300", "border-emerald-500/40");
+  window.setTimeout(() => {
+    button.textContent = originalLabel;
+    button.classList.remove("text-emerald-300", "border-emerald-500/40");
+  }, 2000);
 }
 
 function formatIsoDate(value) {
@@ -99,6 +131,18 @@ function formatIsoDate(value) {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function formatRelativeOrShortDate(value) {
+  if (!value) return "—";
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return String(value);
+
+  const diffSec = Math.floor((Date.now() - parsed.getTime()) / 1000);
+  if (diffSec >= 0 && diffSec < 60) return "ahora";
+  if (diffSec >= 60 && diffSec < 3600) return `hace ${Math.floor(diffSec / 60)}m`;
+  if (diffSec >= 3600 && diffSec < 86400) return `hace ${Math.floor(diffSec / 3600)}h`;
+  return formatIsoDate(value);
 }
 
 function clearMemoryState() {
@@ -115,11 +159,20 @@ function clearMemoryState() {
     "findings-container",
     "assets-table-body",
     "audit-timeline-container",
+    "summary-recent-activity",
   ];
   for (const id of clearIds) {
     const el = document.getElementById(id);
     if (el) el.textContent = "";
   }
+}
+
+function setMobileSidebarOpen(isOpen) {
+  const sidebar = document.getElementById("portal-sidebar");
+  const backdrop = document.getElementById("sidebar-backdrop");
+  if (!sidebar || !backdrop) return;
+  sidebar.classList.toggle("-translate-x-full", !isOpen);
+  backdrop.classList.toggle("hidden", !isOpen);
 }
 
 // =====================================================================
@@ -179,7 +232,7 @@ async function startMandatoryTotpEnrollmentFlow() {
           text: qrUri,
           width: 180,
           height: 180,
-          colorDark: "#041329",
+          colorDark: "#080A0F",
           colorLight: "#ffffff",
         });
       } else {
@@ -238,33 +291,165 @@ function renderPortalHeader() {
   const tenantEl = document.getElementById("nav-tenant-id");
   const emailEl = document.getElementById("nav-user-email");
   const roleEl = document.getElementById("nav-user-role");
+  const avatarEl = document.getElementById("nav-user-avatar");
   const aiBadge = document.getElementById("nav-ai-badge");
   const zeroAiBanner = document.getElementById("summary-zero-ai-banner");
 
+  const displayEmail = me.email || me.uid || "usuario";
   if (tenantEl) tenantEl.textContent = me.tenant_id;
-  if (emailEl) emailEl.textContent = me.email || me.uid;
+  if (emailEl) emailEl.textContent = displayEmail;
   if (roleEl) roleEl.textContent = me.tenant_role || me.role || "viewer";
+  if (avatarEl) avatarEl.textContent = displayEmail.charAt(0).toUpperCase();
 
   if (me.ai_enabled === false) {
     if (aiBadge) {
-      aiBadge.textContent = "Modo 100% Determinista / Cero IA";
-      aiBadge.className =
-        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-xs font-medium";
+      aiBadge.className = "flex items-center gap-2 text-[11px] text-cyan-300 font-medium";
+      aiBadge.innerHTML =
+        `<span class="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0"></span>` +
+        `<span class="truncate">Modo 100% Determinista / Cero IA</span>`;
     }
     if (zeroAiBanner) zeroAiBanner.classList.remove("hidden");
   } else {
     if (aiBadge) {
-      aiBadge.textContent = "IA Cognitiva Habilitada";
-      aiBadge.className =
-        "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/15 border border-amber-500/30 text-amber-300 text-xs font-medium";
+      aiBadge.className = "flex items-center gap-2 text-[11px] text-amber-300 font-medium";
+      aiBadge.innerHTML =
+        `<span class="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>` +
+        `<span class="truncate">IA Cognitiva Habilitada</span>`;
     }
     if (zeroAiBanner) zeroAiBanner.classList.add("hidden");
   }
 }
 
 // =====================================================================
-// Vista 1: Resumen (GET /api/v1/dashboard/summary)
+// Vista 1: Resumen (KPIs + SVG Gauge Determinista + Actividad Reciente)
 // =====================================================================
+
+function renderPostureGauge(crit, high, med, low) {
+  const totalOpen = crit + high + med + low;
+  const penalty = crit * 25 + high * 12 + med * 5 + low * 2;
+  const score = Math.max(0, Math.min(100, 100 - penalty));
+
+  let strokeColor = "#10B981";
+  let gradeLabel = "Óptima";
+  let pillClass = "bg-emerald-500/10 border-emerald-500/25 text-emerald-300";
+  let caption = "Sin hallazgos abiertos detectados en el perímetro.";
+
+  if (score < 55) {
+    strokeColor = "#F43F5E";
+    gradeLabel = "Riesgo Alto";
+    pillClass = "bg-rose-500/10 border-rose-500/25 text-rose-300";
+    caption = "Existen hallazgos críticos o altos que requieren remediación prioritaria.";
+  } else if (score < 75) {
+    strokeColor = "#F59E0B";
+    gradeLabel = "Atención";
+    pillClass = "bg-amber-500/10 border-amber-500/25 text-amber-300";
+    caption = "Postura intermedia: revisa hallazgos abiertos y endurece controles perimetrales.";
+  } else if (score < 90) {
+    strokeColor = "#38BDF8";
+    gradeLabel = "Saludable";
+    pillClass = "bg-sky-500/10 border-sky-500/25 text-sky-300";
+    caption = "Exposición acotada con oportunidades menores de endurecimiento.";
+  } else if (totalOpen > 0) {
+    caption = "Postura sólida con únicamente observaciones menores abiertas.";
+  }
+
+  const arcEl = document.getElementById("posture-gauge-arc");
+  if (arcEl) {
+    const offset = GAUGE_CIRCUMFERENCE * (1 - score / 100);
+    arcEl.setAttribute("stroke-dasharray", GAUGE_CIRCUMFERENCE.toFixed(2));
+    arcEl.setAttribute("stroke-dashoffset", offset.toFixed(2));
+    arcEl.setAttribute("stroke", strokeColor);
+  }
+
+  const scoreEl = document.getElementById("posture-score-value");
+  if (scoreEl) scoreEl.textContent = String(score);
+
+  const pillEl = document.getElementById("gauge-grade-pill");
+  if (pillEl) {
+    pillEl.textContent = gradeLabel;
+    pillEl.className = `px-2 py-0.5 rounded-md border text-[11px] font-mono font-semibold ${pillClass}`;
+  }
+
+  const capEl = document.getElementById("posture-score-caption");
+  if (capEl) capEl.textContent = caption;
+
+  const totalLabel = document.getElementById("severity-total-label");
+  if (totalLabel) totalLabel.textContent = `${totalOpen} abiertos`;
+
+  const setDist = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(val);
+  };
+  setDist("dist-count-critical", crit);
+  setDist("dist-count-high", high);
+  setDist("dist-count-medium", med);
+  setDist("dist-count-low", low);
+
+  const barEl = document.getElementById("severity-distribution-bar");
+  if (barEl) {
+    if (totalOpen === 0) {
+      barEl.innerHTML = `<div class="h-full w-full bg-emerald-500/40 rounded-full"></div>`;
+    } else {
+      const segments = [
+        { count: crit, color: "bg-rose-500" },
+        { count: high, color: "bg-amber-500" },
+        { count: med, color: "bg-sky-400" },
+        { count: low, color: "bg-slate-500" },
+      ].filter((s) => s.count > 0);
+
+      barEl.innerHTML = segments
+        .map((s) => {
+          const pct = Math.max(4, Math.round((s.count / totalOpen) * 100));
+          return `<div class="h-full ${s.color} first:rounded-l-full last:rounded-r-full" style="width:${pct}%"></div>`;
+        })
+        .join("");
+    }
+  }
+}
+
+function renderSummaryRecentActivity() {
+  const container = document.getElementById("summary-recent-activity");
+  if (!container) return;
+
+  const recent = (state.auditLogs || []).slice(0, 5);
+  if (!recent.length) {
+    container.innerHTML = `
+      <div class="p-8 text-center">
+        <svg class="w-7 h-7 mx-auto text-slate-600 mb-2" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 109-9 9.75 9.75 0 00-6.74 2.74L3 8M12 7v5l3 2" />
+        </svg>
+        <p class="text-xs font-medium text-slate-300">Sin eventos recientes</p>
+        <p class="text-[11px] text-slate-500 mt-1">Registra un dominio o ejecuta un escaneo para visualizar la actividad del perímetro.</p>
+      </div>`;
+    return;
+  }
+
+  const badgePalette = {
+    CRITICAL: "bg-rose-500/10 border-rose-500/25 text-rose-300",
+    HIGH: "bg-amber-500/10 border-amber-500/25 text-amber-300",
+    MEDIUM: "bg-sky-500/10 border-sky-500/25 text-sky-300",
+    LOW: "bg-slate-400/10 border-white/[0.1] text-slate-300",
+    INFO: "bg-white/[0.04] border-white/[0.08] text-slate-300",
+  };
+
+  container.innerHTML = recent
+    .map((log) => {
+      const meta = classifyAuditLogMeta(log);
+      const summaryText = formatAuditLogSummary(log, meta);
+      const timeText = formatRelativeOrShortDate(log.timestamp);
+      const badgeCls = badgePalette[meta.severity] || badgePalette.INFO;
+
+      return `
+        <div class="px-5 py-3 hover:bg-white/[0.02] transition flex items-center justify-between gap-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <span class="px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold shrink-0 ${badgeCls}">${escapeHtml(meta.severity)}</span>
+            <p class="text-xs text-slate-200 truncate">${escapeHtml(summaryText)}</p>
+          </div>
+          <span class="text-[11px] font-mono tabular-nums text-slate-500 shrink-0">${escapeHtml(timeText)}</span>
+        </div>`;
+    })
+    .join("");
+}
 
 async function loadSummary() {
   const res = await apiFetch("/api/v1/dashboard/summary");
@@ -302,6 +487,15 @@ async function loadSummary() {
   setText("kpi-findings-med-low", med + low);
   setText("kpi-sev-medium", med);
   setText("kpi-sev-low", low);
+
+  const navBadge = document.getElementById("nav-findings-badge");
+  if (navBadge) {
+    const urgent = crit + high;
+    navBadge.textContent = String(urgent);
+    navBadge.classList.toggle("hidden", urgent === 0);
+  }
+
+  renderPostureGauge(crit, high, med, low);
 }
 
 // =====================================================================
@@ -312,7 +506,7 @@ async function loadDomains() {
   const container = document.getElementById("domains-list-container");
   const res = await apiFetch("/api/v1/domains");
   if (!res.ok || !res.data) {
-    if (container) container.innerHTML = `<div class="p-6 text-sm text-red-300">Error cargando dominios.</div>`;
+    if (container) container.innerHTML = `<div class="p-6 text-xs text-rose-300">Error cargando dominios.</div>`;
     return;
   }
 
@@ -326,8 +520,13 @@ function renderDomains() {
 
   if (!state.domains.length) {
     container.innerHTML = `
-      <div class="p-8 text-center text-sm text-slate-400">
-        No hay dominios registrados aún. Agrega tu primer dominio arriba para iniciar el inventario pasivo.
+      <div class="p-10 text-center">
+        <svg class="w-8 h-8 mx-auto text-slate-600 mb-3" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="9" />
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3.6 9h16.8M3.6 15h16.8M12 3a13.5 13.5 0 010 18" />
+        </svg>
+        <p class="text-sm font-medium text-slate-200">Sin dominios registrados</p>
+        <p class="text-xs text-slate-500 mt-1">Registra tu primer dominio arriba para iniciar el descubrimiento pasivo y habilitar la verificación DNS TXT.</p>
       </div>`;
     return;
   }
@@ -340,23 +539,24 @@ function renderDomains() {
       const safeToken = escapeHtml(dom.verification_token);
 
       const statusBadge = isVerified
-        ? `<span class="px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[11px] font-semibold">VERIFIED</span>`
-        : `<span class="px-2.5 py-0.5 rounded-full bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] font-semibold">PENDING</span>`;
+        ? `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[11px] font-mono font-medium"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>VERIFIED</span>`
+        : `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] font-mono font-medium"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>PENDING</span>`;
 
       const txtBlock = !isVerified
         ? `
-          <div class="mt-3 rounded-lg bg-slate-950/80 border border-amber-500/30 p-3 space-y-2">
-            <p class="text-[11px] text-amber-200 font-medium">
-              Agrega este registro TXT en el DNS de <span class="font-mono text-white">${safeFqdn}</span> (o en <span class="font-mono text-white">_sentinel-verify.${safeFqdn}</span>):
-            </p>
-            <div class="flex flex-wrap items-center gap-2">
-              <code class="flex-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs font-mono text-cyan-300 break-all">${safeToken}</code>
+          <div class="mt-4 terminal-box rounded-xl overflow-hidden">
+            <div class="px-3.5 py-2 border-b border-white/[0.06] flex items-center justify-between text-[11px] text-slate-400">
+              <span class="font-mono">DNS TXT • Verificación de propiedad</span>
+              <span class="text-amber-300/90">Host: <span class="font-mono">${safeFqdn}</span> o <span class="font-mono">_sentinel-verify.${safeFqdn}</span></span>
+            </div>
+            <div class="p-3.5 flex flex-wrap items-center gap-2.5">
+              <code class="flex-1 text-xs font-mono text-cyan-300 break-all select-all">${safeToken}</code>
               <button type="button" data-action="copy-token" data-token="${safeToken}"
-                class="px-3 py-1.5 rounded-md bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 border border-slate-700">
+                class="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs font-medium text-slate-200 border border-white/[0.09] transition whitespace-nowrap">
                 Copiar TXT
               </button>
               <button type="button" data-action="verify-domain" data-domain-id="${safeId}"
-                class="px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 font-semibold text-xs transition">
+                class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-obsidian-950 font-semibold text-xs transition whitespace-nowrap">
                 Verificar DNS TXT
               </button>
             </div>
@@ -365,30 +565,30 @@ function renderDomains() {
 
       const activeBtn = isVerified
         ? `<button type="button" data-action="scan-active" data-domain-id="${safeId}"
-            class="px-3 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-xs font-medium transition">
+            class="px-3 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs font-medium transition">
             Escaneo Activo (Solo Lectura)
           </button>`
         : `<button type="button" disabled
             title="Verifica la propiedad DNS TXT del dominio para habilitar el escaneo activo de solo lectura."
-            class="px-3 py-1.5 rounded-lg bg-slate-800/60 border border-slate-700/60 text-slate-500 text-xs font-medium cursor-not-allowed">
+            class="px-3 py-1.5 rounded-lg bg-white/[0.02] border border-white/[0.06] text-slate-500 text-xs font-medium cursor-not-allowed">
             Escaneo Activo (Solo Lectura)
           </button>`;
 
       return `
-        <div class="p-5 hover:bg-slate-900/40 transition">
+        <div class="p-5 hover:bg-white/[0.015] transition">
           <div class="flex flex-wrap items-center justify-between gap-3">
             <div class="flex items-center gap-3">
-              <span class="text-base font-bold font-mono text-white">${safeFqdn}</span>
+              <span class="text-sm font-semibold font-mono text-white">${safeFqdn}</span>
               ${statusBadge}
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <button type="button" data-action="scan-passive" data-domain-id="${safeId}"
-                class="px-3 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 text-xs font-medium transition">
+                class="px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.09] text-slate-200 text-xs font-medium transition">
                 Escaneo Pasivo
               </button>
               ${activeBtn}
               <button type="button" data-action="delete-domain" data-domain-id="${safeId}" data-fqdn="${safeFqdn}"
-                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-red-500/20 hover:border-red-500/40 hover:text-red-200 border border-slate-700 text-slate-400 text-xs font-medium transition">
+                class="px-3 py-1.5 rounded-lg bg-transparent hover:bg-rose-500/10 hover:border-rose-500/30 hover:text-rose-200 border border-white/[0.07] text-slate-400 text-xs font-medium transition">
                 Eliminar
               </button>
             </div>
@@ -428,17 +628,22 @@ function renderFindings() {
 
   if (!state.findings.length) {
     container.innerHTML = `
-      <div class="p-8 text-center text-sm text-slate-400">
-        No hay hallazgos registrados para el filtro actual.
+      <div class="p-10 text-center">
+        <svg class="w-8 h-8 mx-auto text-emerald-400/70 mb-3" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l8 4v5c0 5.25-3.5 9.74-8 11-4.5-1.26-8-5.75-8-11V7l8-4z" />
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4" />
+        </svg>
+        <p class="text-sm font-medium text-slate-200">Sin hallazgos abiertos para el filtro actual</p>
+        <p class="text-xs text-slate-500 mt-1">Ejecuta un Escaneo Activo (Solo Lectura) sobre un dominio verificado para evaluar riesgos perimetrales.</p>
       </div>`;
     return;
   }
 
   const sevStyles = {
-    CRITICAL: "bg-red-500/20 border-red-500/50 text-red-200",
-    HIGH: "bg-amber-500/20 border-amber-500/50 text-amber-200",
-    MEDIUM: "bg-cyan-500/15 border-cyan-500/40 text-cyan-200",
-    LOW: "bg-slate-800 border-slate-700 text-slate-300",
+    CRITICAL: "bg-rose-500/10 border-rose-500/25 text-rose-300",
+    HIGH: "bg-amber-500/10 border-amber-500/25 text-amber-300",
+    MEDIUM: "bg-sky-500/10 border-sky-500/25 text-sky-300",
+    LOW: "bg-white/[0.04] border-white/[0.1] text-slate-300",
   };
 
   container.innerHTML = state.findings
@@ -454,35 +659,36 @@ function renderFindings() {
         String(f.code || "").includes("DANGLING_IP") ||
         String(f.code || "").includes("TAKEOVER");
 
-      const stepsHtml = Array.isArray(f.remediation_steps) && f.remediation_steps.length
-        ? `<ul class="mt-2 space-y-1 list-disc list-inside text-xs text-slate-300">
-            ${f.remediation_steps.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}
-          </ul>`
-        : "";
+      const stepsHtml =
+        Array.isArray(f.remediation_steps) && f.remediation_steps.length
+          ? `<ul class="mt-3 space-y-1.5 text-xs text-slate-300 pl-4 list-disc marker:text-slate-600">
+              ${f.remediation_steps.map((s) => `<li>${escapeHtml(s)}</li>`).join("")}
+            </ul>`
+          : "";
 
       const highlightClass = isDangling
-        ? "border-l-4 border-l-red-500 bg-red-950/15"
+        ? "border-l-2 border-l-rose-500 bg-rose-500/[0.03]"
         : "";
 
       const takeoverBadge = isDangling
-        ? `<span class="px-2 py-0.5 rounded bg-red-500/20 border border-red-500/40 text-red-200 text-[10px] font-bold uppercase">Dangling IP / Takeover</span>`
+        ? `<span class="px-2 py-0.5 rounded bg-rose-500/15 border border-rose-500/30 text-rose-200 text-[10px] font-mono uppercase">Dangling IP / Takeover</span>`
         : "";
 
       return `
-        <div class="p-5 ${highlightClass}">
+        <div class="p-5 hover:bg-white/[0.015] transition ${highlightClass}">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${sevStyles[sev] || sevStyles.LOW}">${sev}</span>
+              <span class="px-2 py-0.5 rounded-md border text-[10px] font-mono font-semibold ${sevStyles[sev] || sevStyles.LOW}">${sev}</span>
               ${takeoverBadge}
-              <h4 class="text-sm font-bold text-white">${title}</h4>
+              <h4 class="text-sm font-semibold text-white">${title}</h4>
             </div>
             <span class="font-mono text-xs text-cyan-300">${sub}</span>
           </div>
-          <p class="text-xs text-slate-300 mt-2 leading-relaxed">${summary}</p>
+          <p class="text-xs text-slate-400 mt-2 leading-relaxed">${summary}</p>
           ${stepsHtml}
-          <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+          <div class="mt-3.5 pt-3 border-t border-white/[0.05] flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <span class="font-mono text-slate-500">${code}</span>
-            ${compliance ? `<span class="text-emerald-300/90">${compliance}</span>` : ""}
+            ${compliance ? `<span class="text-emerald-300/80">${compliance}</span>` : ""}
           </div>
         </div>`;
     })
@@ -494,7 +700,16 @@ function renderAssets() {
   if (!tbody) return;
 
   if (!state.assets.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="px-5 py-6 text-center text-slate-400">Aún no hay activos descubiertos. Ejecuta un Escaneo Pasivo en la pestaña Dominios.</td></tr>`;
+    tbody.innerHTML = `
+      <tr>
+        <td colspan="6" class="px-5 py-10 text-center">
+          <svg class="w-7 h-7 mx-auto text-slate-600 mb-2" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
+          </svg>
+          <p class="text-xs font-medium text-slate-300">Sin activos descubiertos</p>
+          <p class="text-[11px] text-slate-500 mt-1">Ejecuta un Escaneo Pasivo desde la sección Dominios para poblar tu inventario.</p>
+        </td>
+      </tr>`;
     return;
   }
 
@@ -502,21 +717,47 @@ function renderAssets() {
     .map((a) => {
       const sub = escapeHtml(a.subdomain || a.asset_id || "—");
       const dnsBadge = a.dns_active
-        ? `<span class="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">Activo</span>`
-        : `<span class="px-2 py-0.5 rounded-full bg-slate-800 text-slate-400 border border-slate-700">Histórico</span>`;
+        ? `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-300 border border-emerald-500/25 font-mono text-[10px]">Activo</span>`
+        : `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-white/[0.04] text-slate-400 border border-white/[0.08] font-mono text-[10px]">Histórico</span>`;
       const typeBadge = a.is_wildcard
-        ? `<span class="px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/40 font-semibold">Wildcard DNS</span>`
-        : `<span class="px-2 py-0.5 rounded-full bg-cyan-500/10 text-cyan-300 border border-cyan-500/30">Estándar</span>`;
+        ? `<span class="px-2 py-0.5 rounded-md bg-amber-500/10 text-amber-300 border border-amber-500/25 font-mono text-[10px]">Wildcard DNS</span>`
+        : `<span class="px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-300 border border-sky-500/20 font-mono text-[10px]">Estándar</span>`;
 
-      const ips = Array.isArray(a.ips) && a.ips.length ? a.ips.join(", ") : a.cname ? `CNAME → ${a.cname}` : "—";
+      let sslCell = `<span class="text-slate-600">—</span>`;
+      const certType = a.ssl_cert_type || (a.ssl_certificate && a.ssl_certificate.cert_type);
+      const daysLeft =
+        a.ssl_days_remaining !== undefined
+          ? a.ssl_days_remaining
+          : a.ssl_certificate && a.ssl_certificate.days_remaining;
+      if (certType || daysLeft !== undefined) {
+        const daysNum = Number(daysLeft);
+        const sslTone =
+          !Number.isNaN(daysNum) && daysNum <= 15
+            ? "text-rose-300"
+            : !Number.isNaN(daysNum) && daysNum <= 30
+            ? "text-amber-300"
+            : "text-emerald-300";
+        const label = [certType ? String(certType) : null, !Number.isNaN(daysNum) ? `${daysNum}d` : null]
+          .filter(Boolean)
+          .join(" · ");
+        sslCell = `<span class="font-mono tabular-nums text-[11px] ${sslTone}">${escapeHtml(label)}</span>`;
+      }
+
+      const ips =
+        Array.isArray(a.ips) && a.ips.length
+          ? a.ips.join(", ")
+          : a.cname
+          ? `CNAME → ${a.cname}`
+          : "—";
       const sources = Array.isArray(a.sources) && a.sources.length ? a.sources.join(", ") : "—";
 
       return `
-        <tr class="hover:bg-slate-900/40">
+        <tr class="hover:bg-white/[0.02] transition">
           <td class="px-5 py-3 font-mono text-white font-medium">${sub}</td>
           <td class="px-5 py-3">${dnsBadge}</td>
           <td class="px-5 py-3">${typeBadge}</td>
-          <td class="px-5 py-3 font-mono text-slate-300">${escapeHtml(ips)}</td>
+          <td class="px-5 py-3">${sslCell}</td>
+          <td class="px-5 py-3 font-mono tabular-nums text-slate-300">${escapeHtml(ips)}</td>
           <td class="px-5 py-3 text-slate-400">${escapeHtml(sources)}</td>
         </tr>`;
     })
@@ -524,7 +765,7 @@ function renderAssets() {
 }
 
 // =====================================================================
-// Vista 4: Audit Log (Historial Cronológico)
+// Vista 4: Audit Log (Historial Cronológico Legible + JSON Colapsable)
 // =====================================================================
 
 async function loadAuditLogs() {
@@ -533,6 +774,7 @@ async function loadAuditLogs() {
 
   state.auditLogs = res.data.audit_logs || [];
   renderAuditLogs();
+  renderSummaryRecentActivity();
 }
 
 function classifyAuditLogMeta(log) {
@@ -643,9 +885,9 @@ function renderAuditKeyDetails(log, meta) {
   return chips
     .map(
       (chip) =>
-        `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-[11px] text-slate-300">` +
-        `<span class="text-slate-500">${escapeHtml(chip.label)}:</span> ` +
-        `<span class="font-medium text-slate-200">${escapeHtml(chip.value)}</span>` +
+        `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-obsidian-950 border border-white/[0.06] text-[11px] text-slate-300">` +
+        `<span class="text-slate-500">${escapeHtml(chip.label)}</span>` +
+        `<span class="font-mono text-slate-200">${escapeHtml(chip.value)}</span>` +
         `</span>`
     )
     .join("");
@@ -661,23 +903,30 @@ function renderAuditLogs() {
   const rows = state.auditLogs.filter((item) => !filterType || item.type === filterType);
 
   if (!rows.length) {
-    container.innerHTML = `<div class="py-6 text-center text-sm text-slate-400">No hay eventos registrados en el historial.</div>`;
+    container.innerHTML = `
+      <div class="py-10 text-center">
+        <svg class="w-8 h-8 mx-auto text-slate-600 mb-3" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 109-9 9.75 9.75 0 00-6.74 2.74L3 8M12 7v5l3 2" />
+        </svg>
+        <p class="text-sm font-medium text-slate-200">Sin registros en el historial</p>
+        <p class="text-xs text-slate-500 mt-1">Las acciones del portal y diferencias del perímetro quedarán auditadas aquí automáticamente.</p>
+      </div>`;
     return;
   }
 
   const severityBadgeMap = {
-    CRITICAL: "bg-red-500/20 border-red-500/50 text-red-200",
-    HIGH: "bg-amber-500/20 border-amber-500/50 text-amber-200",
-    MEDIUM: "bg-amber-500/15 border-amber-500/35 text-amber-300",
-    LOW: "bg-slate-800 border-slate-700 text-slate-300",
-    INFO: "bg-cyan-500/15 border-cyan-500/35 text-cyan-200",
+    CRITICAL: "bg-rose-500/10 border-rose-500/25 text-rose-300",
+    HIGH: "bg-amber-500/10 border-amber-500/25 text-amber-300",
+    MEDIUM: "bg-sky-500/10 border-sky-500/25 text-sky-300",
+    LOW: "bg-white/[0.04] border-white/[0.1] text-slate-300",
+    INFO: "bg-white/[0.04] border-white/[0.09] text-slate-300",
   };
 
   const categoryBadgeMap = {
-    DOMAIN: "bg-emerald-500/15 border-emerald-500/35 text-emerald-300",
-    SCAN: "bg-cyan-500/15 border-cyan-500/35 text-cyan-300",
-    DIFF: "bg-amber-500/15 border-amber-500/35 text-amber-300",
-    PORTAL: "bg-emerald-500/15 border-emerald-500/35 text-emerald-300",
+    DOMAIN: "bg-emerald-500/10 border-emerald-500/25 text-emerald-300",
+    SCAN: "bg-cyan-500/10 border-cyan-500/25 text-cyan-300",
+    DIFF: "bg-amber-500/10 border-amber-500/25 text-amber-300",
+    PORTAL: "bg-emerald-500/10 border-emerald-500/25 text-emerald-300",
   };
 
   container.innerHTML = rows
@@ -688,7 +937,7 @@ function renderAuditLogs() {
       const safePrettyJson = escapeHtml(JSON.stringify(meta.details, null, 2));
       const dotColor =
         meta.severity === "CRITICAL"
-          ? "bg-red-400"
+          ? "bg-rose-400"
           : meta.severity === "HIGH"
           ? "bg-amber-400"
           : meta.isDiff
@@ -696,33 +945,34 @@ function renderAuditLogs() {
           : "bg-emerald-400";
 
       const originBadge = meta.isDiff
-        ? `<span class="px-2 py-0.5 rounded-md bg-cyan-500/15 border border-cyan-500/40 text-cyan-300 text-[10px] font-bold">PERIMETER_DIFF</span>`
-        : `<span class="px-2 py-0.5 rounded-md bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[10px] font-bold">PORTAL_ACTION</span>`;
+        ? `<span class="px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/25 text-cyan-300 text-[10px] font-mono">PERIMETER_DIFF</span>`
+        : `<span class="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-mono">PORTAL_ACTION</span>`;
 
-      const sevBadge = `<span class="px-2 py-0.5 rounded-md border text-[10px] font-bold ${severityBadgeMap[meta.severity] || severityBadgeMap.INFO}">${escapeHtml(meta.severity)}</span>`;
-      const catBadge = `<span class="px-2 py-0.5 rounded-md border text-[10px] font-semibold ${categoryBadgeMap[meta.category] || categoryBadgeMap.PORTAL}">${escapeHtml(meta.category)}</span>`;
+      const sevBadge = `<span class="px-2 py-0.5 rounded-md border text-[10px] font-mono font-semibold ${severityBadgeMap[meta.severity] || severityBadgeMap.INFO}">${escapeHtml(meta.severity)}</span>`;
+      const catBadge = `<span class="px-2 py-0.5 rounded-md border text-[10px] font-mono ${categoryBadgeMap[meta.category] || categoryBadgeMap.PORTAL}">${escapeHtml(meta.category)}</span>`;
 
       return `
-        <div class="relative pl-6 pb-3 border-l border-slate-800 last:pb-0">
-          <span class="absolute -left-1.5 top-2 w-3 h-3 rounded-full ${dotColor} ring-4 ring-slate-950"></span>
-          <div class="rounded-xl bg-slate-950/65 border border-slate-800/90 p-4 hover:border-slate-700 transition">
+        <div class="relative pl-6 pb-3 border-l border-white/[0.08] last:pb-0">
+          <span class="absolute -left-[5px] top-2.5 w-2.5 h-2.5 rounded-full ${dotColor} ring-4 ring-obsidian-800"></span>
+          <div class="rounded-xl bg-obsidian-950/70 border border-white/[0.07] p-4 hover:border-white/[0.12] transition">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
                 ${sevBadge}
                 ${catBadge}
                 ${originBadge}
               </div>
-              <span class="text-[11px] font-medium text-slate-400">${escapeHtml(formatIsoDate(log.timestamp))}</span>
+              <span class="text-[11px] font-mono tabular-nums text-slate-500">${escapeHtml(formatIsoDate(log.timestamp))}</span>
             </div>
-            <p class="text-sm font-semibold text-white mt-2 leading-snug">${escapeHtml(summaryText)}</p>
+            <p class="text-[13px] font-medium text-white mt-2.5 leading-snug">${escapeHtml(summaryText)}</p>
             <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
               ${keyDetailsHtml}
             </div>
             <details class="audit-json-details mt-3">
-              <summary class="cursor-pointer select-none text-[11px] font-medium text-slate-400 hover:text-cyan-300 inline-flex items-center gap-1.5 transition">
-                <span>▸ Ver JSON técnico</span>
+              <summary class="cursor-pointer select-none text-[11px] font-medium text-slate-500 hover:text-cyan-300 inline-flex items-center gap-1.5 transition">
+                <span class="json-chevron inline-block transition-transform">▸</span>
+                <span>Ver JSON técnico</span>
               </summary>
-              <pre class="mt-2 p-3 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-words">${safePrettyJson}</pre>
+              <pre class="mt-2.5 p-3.5 rounded-lg terminal-box text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-words leading-relaxed">${safePrettyJson}</pre>
             </details>
           </div>
         </div>`;
@@ -739,8 +989,9 @@ function switchTab(tabName) {
 
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     const isActive = btn.dataset.tab === tabName;
-    btn.classList.toggle("border-cyan-400", isActive);
-    btn.classList.toggle("text-cyan-300", isActive);
+    btn.classList.toggle("bg-white/[0.06]", isActive);
+    btn.classList.toggle("border-white/[0.08]", isActive);
+    btn.classList.toggle("text-white", isActive);
     btn.classList.toggle("border-transparent", !isActive);
     btn.classList.toggle("text-slate-400", !isActive);
   });
@@ -748,6 +999,27 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("hidden", panel.id !== `tab-${tabName}`);
   });
+
+  const meta = TAB_HEADER_META[tabName] || TAB_HEADER_META.summary;
+  const titleEl = document.getElementById("header-view-title");
+  const subtitleEl = document.getElementById("header-view-subtitle");
+  if (titleEl) titleEl.textContent = meta.title;
+  if (subtitleEl) subtitleEl.textContent = meta.subtitle;
+
+  setMobileSidebarOpen(false);
+}
+
+async function refreshActiveTab() {
+  if (state.activeTab === "summary") {
+    await Promise.all([loadSummary(), loadAuditLogs()]);
+  } else if (state.activeTab === "domains") {
+    await loadDomains();
+  } else if (state.activeTab === "findings") {
+    await loadFindingsAndAssets();
+  } else if (state.activeTab === "audit") {
+    await loadAuditLogs();
+  }
+  showToast("Datos actualizados.", "info");
 }
 
 async function handleDomainActionClick(event) {
@@ -761,6 +1033,7 @@ async function handleDomainActionClick(event) {
     const token = button.dataset.token || "";
     try {
       await navigator.clipboard.writeText(token);
+      flashCopyFeedback(button, "Copiar TXT");
       showToast("Token TXT copiado al portapapeles.", "success");
     } catch {
       showToast("No se pudo copiar automáticamente. Cópialo manualmente.", "warning");
@@ -850,6 +1123,39 @@ async function handleDomainActionClick(event) {
 }
 
 function bindEvents() {
+  // Mobile Sidebar Controls
+  const mobileBtn = document.getElementById("btn-mobile-menu");
+  if (mobileBtn) mobileBtn.addEventListener("click", () => setMobileSidebarOpen(true));
+
+  const closeSidebarBtn = document.getElementById("btn-close-sidebar");
+  if (closeSidebarBtn) closeSidebarBtn.addEventListener("click", () => setMobileSidebarOpen(false));
+
+  const backdrop = document.getElementById("sidebar-backdrop");
+  if (backdrop) backdrop.addEventListener("click", () => setMobileSidebarOpen(false));
+
+  // Header contextual refresh + shortcut to Audit Log
+  const headerRefresh = document.getElementById("btn-header-refresh");
+  if (headerRefresh) headerRefresh.addEventListener("click", refreshActiveTab);
+
+  const viewAllAudit = document.getElementById("btn-view-all-audit");
+  if (viewAllAudit) viewAllAudit.addEventListener("click", () => switchTab("audit"));
+
+  // Copy Static Egress IP (136.113.160.136)
+  const copyEgressBtn = document.getElementById("btn-copy-egress-ip");
+  if (copyEgressBtn) {
+    copyEgressBtn.addEventListener("click", async () => {
+      const ipEl = document.getElementById("static-egress-ip");
+      const ipText = (ipEl ? ipEl.textContent : STATIC_EGRESS_IP).trim();
+      try {
+        await navigator.clipboard.writeText(ipText);
+        flashCopyFeedback(copyEgressBtn, "Copiar");
+        showToast("IP fija de escaneo copiada al portapapeles.", "success");
+      } catch {
+        showToast("No se pudo copiar automáticamente.", "warning");
+      }
+    });
+  }
+
   // Login Form
   const loginForm = document.getElementById("login-form");
   if (loginForm) {
@@ -939,6 +1245,7 @@ function bindEvents() {
       const secret = document.getElementById("totp-secret-key").textContent || "";
       try {
         await navigator.clipboard.writeText(secret.trim());
+        flashCopyFeedback(btnCopySecret, "Copiar");
         showToast("Clave secreta TOTP copiada.", "success");
       } catch {
         showToast("No se pudo copiar la clave automáticamente.", "warning");
@@ -946,7 +1253,7 @@ function bindEvents() {
     });
   }
 
-  // Logout buttons (Header, Enroll, No-Tenant)
+  // Logout buttons (Sidebar, Enroll, No-Tenant)
   const doLogout = async () => {
     await logoutCurrentUser();
     clearMemoryState();
@@ -958,7 +1265,7 @@ function bindEvents() {
     if (el) el.addEventListener("click", doLogout);
   }
 
-  // Tabs
+  // Sidebar Tabs
   document.querySelectorAll(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
