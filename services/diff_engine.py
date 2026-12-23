@@ -150,7 +150,80 @@ def compute_perimeter_diff(
                 }
             )
 
-    # 4. NEW_HIGH_RISK_FINDING (CRITICAL o HIGH, incluyendo Dangling IP / Redirect Takeover)
+    # 4. Superficie de Autenticación (nuevo panel expuesto o degradación de blindaje)
+    for sub in sorted(curr_map.keys()):
+        curr_auth = curr_map[sub].get("auth_surface")
+        if not isinstance(curr_auth, dict):
+            continue
+        prev_auth = prev_map.get(sub, {}).get("auth_surface")
+        prev_auth_dict = prev_auth if isinstance(prev_auth, dict) else {}
+
+        curr_has_auth = bool(curr_auth.get("auth_surface_detected"))
+        prev_has_auth = bool(prev_auth_dict.get("auth_surface_detected"))
+
+        curr_panels = set(curr_auth.get("detected_panels") or [])
+        prev_panels = set(prev_auth_dict.get("detected_panels") or [])
+        newly_exposed_panels = sorted(list(curr_panels - prev_panels))
+
+        # 4a. Nuevo panel de autenticación o ruta de login expuesta
+        if (curr_has_auth and not prev_has_auth) or newly_exposed_panels:
+            is_high_risk = (
+                bool(curr_auth.get("exposed_over_http"))
+                or bool(curr_auth.get("basic_auth_detected"))
+                or not bool(curr_auth.get("waf_cdn_detected"))
+            )
+            events.append(
+                {
+                    "event_type": "NEW_AUTH_SURFACE_EXPOSED",
+                    "severity": "HIGH" if is_high_risk else "MEDIUM",
+                    "subdomain": sub,
+                    "details": {
+                        "subdomain": sub,
+                        "auth_type": curr_auth.get("auth_type"),
+                        "new_panels": newly_exposed_panels,
+                        "detected_panels": sorted(list(curr_panels)),
+                        "exposed_over_http": bool(curr_auth.get("exposed_over_http")),
+                        "waf_cdn_provider": curr_auth.get("waf_cdn_provider"),
+                    },
+                    "detected_at": detected_at,
+                }
+            )
+
+        # 4b. Degradación de blindaje (pérdida de WAF/CDN, paso a HTTP o aparición de Origin IP Bypass)
+        if prev_auth_dict:
+            degradations: List[str] = []
+            prev_waf = prev_auth_dict.get("waf_cdn_provider")
+            curr_waf = curr_auth.get("waf_cdn_provider")
+            if prev_waf and not curr_waf:
+                degradations.append("WAF_CDN_LOST")
+
+            if not bool(prev_auth_dict.get("exposed_over_http")) and bool(curr_auth.get("exposed_over_http")):
+                degradations.append("DOWNGRADED_TO_HTTP")
+
+            prev_bypass = bool((prev_auth_dict.get("origin_ip_bypass") or {}).get("confirmed"))
+            curr_bypass = bool((curr_auth.get("origin_ip_bypass") or {}).get("confirmed"))
+            if not prev_bypass and curr_bypass:
+                degradations.append("ORIGIN_IP_BYPASS_APPEARED")
+
+            if degradations:
+                events.append(
+                    {
+                        "event_type": "AUTH_SHIELDING_DEGRADED",
+                        "severity": "HIGH",
+                        "subdomain": sub,
+                        "details": {
+                            "subdomain": sub,
+                            "degradations": degradations,
+                            "previous_waf_cdn": prev_waf,
+                            "current_waf_cdn": curr_waf,
+                            "exposed_over_http": bool(curr_auth.get("exposed_over_http")),
+                            "origin_ip_bypass_confirmed": curr_bypass,
+                        },
+                        "detected_at": detected_at,
+                    }
+                )
+
+    # 5. NEW_HIGH_RISK_FINDING (CRITICAL o HIGH, incluyendo Dangling IP / Redirect Takeover / Auth HIGH)
     for finding in new_findings or []:
         sev = str(finding.get("severity") or "").strip().upper()
         if sev in ("CRITICAL", "HIGH"):

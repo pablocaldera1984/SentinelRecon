@@ -9,7 +9,39 @@ VALID_CATEGORIES = (
     "DNS_EXPOSURE",
     "SHADOW_SUBDOMAIN",
     "PORT_EXPOSURE",
+    "AUTH_SURFACE",
 )
+
+VALID_COMPLIANCE_PROFILES = ("GLOBAL", "US_NIST_SOC2", "CL_ANCI")
+DEFAULT_COMPLIANCE_PROFILE = "GLOBAL"
+
+MEDIUM_AUTH_EXACT_RECOMMENDATION = (
+    "Verificar 2FA obligatorio, habilitar rate limiting y restringir acceso por IP o WAF"
+)
+
+
+def normalize_compliance_profile(raw_profile: Any) -> str:
+    """Normaliza compliance_profile a uno de (GLOBAL, US_NIST_SOC2, CL_ANCI); default GLOBAL."""
+    val = str(raw_profile or "").strip().upper()
+    if val in VALID_COMPLIANCE_PROFILES:
+        return val
+    return DEFAULT_COMPLIANCE_PROFILE
+
+
+def get_tenant_compliance_profile(db: Any, tenant_id: str) -> str:
+    """Lee tenants/{tenant_id}.compliance_profile en Firestore; default GLOBAL si falta."""
+    clean_tenant_id = (tenant_id or "").strip()
+    if not clean_tenant_id:
+        return DEFAULT_COMPLIANCE_PROFILE
+
+    try:
+        snapshot = db.collection("tenants").document(clean_tenant_id).get()
+        if not snapshot.exists:
+            return DEFAULT_COMPLIANCE_PROFILE
+        data = snapshot.to_dict() or {}
+        return normalize_compliance_profile(data.get("compliance_profile"))
+    except Exception:
+        return DEFAULT_COMPLIANCE_PROFILE
 
 
 def is_ai_allowed(db: Any, tenant_id: str) -> bool:
@@ -41,19 +73,255 @@ def _infer_category(code: str, raw_category: Any) -> str:
         return cat
 
     c = code.upper()
+    if any(k in c for k in ("AUTH", "BASIC_AUTH", "ORIGIN_IP_BYPASS", "LOGIN", "PANEL")):
+        return "AUTH_SURFACE"
     if any(k in c for k in ("DANGLING", "TAKEOVER", "REDIRECT")):
         return "DANGLING_IP"
-    if any(k in c for k in ("SSL", "TLS", "CERT")):
+    if any(k in c for k in ("SSL", "TLS", "CERT", "HTTP_SECURITY", "HTTP_SERVER")):
         return "SSL_TLS"
-    if any(k in c for k in ("DNS", "SPF", "DMARC", "DKIM", "RBL", "CAA")):
+    if any(k in c for k in ("DNS", "SPF", "DMARC", "DKIM", "RBL", "CAA", "DOMAIN_EXPIRING")):
         return "DNS_EXPOSURE"
     if any(k in c for k in ("PORT", "RDP", "SMB", "SSH", "SHADOW_AI")):
         return "PORT_EXPOSURE"
     return "SHADOW_SUBDOMAIN"
 
 
-def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_finding: Dict[str, Any]) -> Dict[str, Any]:
+def _resolve_compliance_reference(
+    category: str,
+    code: str,
+    compliance_profile: str,
+) -> str:
+    """Resuelve referencias normativas estrictamente según compliance_profile del tenant.
+
+    - GLOBAL y US_NIST_SOC2: únicamente estándares internacionales (OWASP, NIST CSF, CISA KEV, SOC 2),
+      sin ninguna mención a legislación chilena.
+    - CL_ANCI: referencias a Ley N° 21.663 / ANCI / Ley N° 21.719.
+    """
+    profile = normalize_compliance_profile(compliance_profile)
+    cat = category if category in VALID_CATEGORIES else "SHADOW_SUBDOMAIN"
+    c = (code or "").upper()
+
+    if profile == "CL_ANCI":
+        cl_map = {
+            "AUTH_SURFACE": (
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos, 9 Básicos ANCI #5 Asegurar Redes y #8 Uso de MFA) "
+                "y Ley N° 21.719."
+            ),
+            "DANGLING_IP": (
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) "
+                "y Ley N° 21.719 (Prevención de suplantación y fuga de datos)."
+            ),
+            "SSL_TLS": (
+                "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes) "
+                "y Ley N° 21.719 (Seguridad de datos en tránsito)."
+            ),
+            "DNS_EXPOSURE": (
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) "
+                "— Prevención de suplantación y disponibilidad."
+            ),
+            "PORT_EXPOSURE": (
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) y Ley N° 21.719."
+            ),
+            "SHADOW_SUBDOMAIN": (
+                "Ley N° 21.663 (Art. 8 Inventario de Activos y 9 Básicos ANCI #1 Actualizar Periódicamente)."
+            ),
+        }
+        return cl_map[cat]
+
+    if profile == "US_NIST_SOC2":
+        us_map = {
+            "AUTH_SURFACE": (
+                "NIST CSF 2.0 (PR.AA-01/03 Identity & Access Control), SOC 2 (CC6.1 / CC6.6), "
+                "OWASP ASVS V2 & CISA KEV Hardening."
+            ),
+            "DANGLING_IP": (
+                "NIST CSF 2.0 (ID.AM-01 / PR.IR-01), SOC 2 (CC6.6 / CC7.1), "
+                "OWASP Subdomain Takeover Prevention."
+            ),
+            "SSL_TLS": (
+                "NIST CSF 2.0 (PR.DS-02 Data in Transit), SOC 2 (CC6.7), "
+                "OWASP TLS & Secure Headers (RFC 6797)."
+            ),
+            "DNS_EXPOSURE": (
+                "NIST CSF 2.0 (PR.IR-01), SOC 2 (CC6.6 Boundary Protection), "
+                "OWASP Email & DNS Authentication (SPF/DMARC/DNSSEC)."
+            ),
+            "PORT_EXPOSURE": (
+                "NIST CSF 2.0 (PR.IR-01 Network Integrity), SOC 2 (CC6.6), "
+                "CISA KEV & External Attack Surface Hardening."
+            ),
+            "SHADOW_SUBDOMAIN": (
+                "NIST CSF 2.0 (ID.AM-01/02 Asset Inventory), SOC 2 (CC7.1 Continuous Monitoring), OWASP ASM."
+            ),
+        }
+        return us_map[cat]
+
+    # Perfil GLOBAL (estándares internacionales, cero leyes locales)
+    if c in ("HTTP_SECURITY_HEADERS_MISSING", "HTTP_SERVER_BANNER_EXPOSED"):
+        return "OWASP Secure Headers Project, OWASP ASVS (V14) & NIST CSF 2.0 (PR.DS / PR.IR)."
+    if c == "HTTP_BASIC_AUTH_EXPOSED":
+        return "OWASP ASVS (V2 Authentication / MFA), RFC 7617, NIST CSF 2.0 (PR.AA) & SOC 2 (CC6.1)."
+    if c == "ORIGIN_IP_BYPASS_CONFIRMED":
+        return "OWASP Edge/WAF Bypass Prevention, NIST CSF 2.0 (PR.IR-01), SOC 2 (CC6.6) & CISA Edge Hardening."
+
+    global_map = {
+        "AUTH_SURFACE": (
+            "OWASP ASVS (V2 Authentication & V4 Access Control), NIST CSF 2.0 (PR.AA), "
+            "SOC 2 (CC6.1 / CC6.6) & RFC 6797."
+        ),
+        "DANGLING_IP": (
+            "OWASP WSTG (Subdomain Takeover), NIST CSF 2.0 (ID.AM / PR.IR) & SOC 2 (CC6.6)."
+        ),
+        "SSL_TLS": (
+            "OWASP Transport Layer Security Cheat Sheet, RFC 6797 (HSTS), "
+            "NIST CSF 2.0 (PR.DS) & SOC 2 (CC6.7)."
+        ),
+        "DNS_EXPOSURE": (
+            "OWASP Email & DNS Security Best Practices (RFC 7208/7489), NIST CSF 2.0 (PR.IR) & SOC 2 (CC6.6)."
+        ),
+        "PORT_EXPOSURE": (
+            "CISA KEV & External Exposure Hardening, OWASP Attack Surface Reduction, "
+            "NIST CSF 2.0 (PR.IR) & SOC 2 (CC6.6)."
+        ),
+        "SHADOW_SUBDOMAIN": (
+            "OWASP Attack Surface Management, NIST CSF 2.0 (ID.AM Asset Management) & SOC 2 (CC7.1)."
+        ),
+    }
+    return global_map[cat]
+
+
+def _build_rule_payload(
+    code: str,
+    target: str,
+    evidence: Dict[str, Any],
+    raw_finding: Dict[str, Any],
+    compliance_profile: str,
+) -> Dict[str, Any]:
     c = code.upper()
+
+    # =====================================================================
+    # Fase A: Superficie de Autenticación, WAF/Rate-Limit y Origin IP Bypass
+    # =====================================================================
+
+    if c == "AUTH_EXPOSED_OVER_HTTP":
+        paths = ", ".join(evidence.get("http_paths") or ["/"])
+        panels = ", ".join(evidence.get("detected_panels") or [])
+        panel_note = f" (paneles: {panels})" if panels else ""
+        return {
+            "title": "Superficie de Autenticación Expuesta sobre HTTP sin Cifrado",
+            "severity": "HIGH",
+            "category": "AUTH_SURFACE",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' expone autenticación o acceso administrativo sobre HTTP en texto claro "
+                    f"en rutas [{paths}]{panel_note}, permitiendo interceptación de credenciales en tránsito."
+                )
+            ),
+            "remediation_steps": [
+                f"Forzar redirección permanente HTTP 301/308 hacia HTTPS en '{target}' y deshabilitar login sobre puerto 80.",
+                "Habilitar Strict-Transport-Security (HSTS) sobre HTTPS con max-age >= 31536000.",
+                "Verificar 2FA obligatorio, habilitar rate limiting y restringir acceso por IP o WAF.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("AUTH_SURFACE", c, compliance_profile),
+        }
+
+    if c == "HTTP_BASIC_AUTH_EXPOSED":
+        paths = ", ".join(evidence.get("basic_auth_paths") or ["/"])
+        return {
+            "title": "HTTP Basic Auth Expuesto a Internet (Sin Soporte Nativo de 2FA)",
+            "severity": "HIGH",
+            "category": "AUTH_SURFACE",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' responde 401 con desafío WWW-Authenticate: Basic en [{paths}]. "
+                    "HTTP Basic Auth sin soporte nativo de 2FA expone el acceso a relleno de credenciales y phishing."
+                )
+            ),
+            "remediation_steps": [
+                f"Reemplazar HTTP Basic Auth en '{target}' por autenticación federada SSO (OIDC/SAML) con 2FA/MFA obligatorio.",
+                "Mientras se migra, restringir el acceso mediante VPN, Zero Trust Proxy o listas de IPs autorizadas en el WAF.",
+                "Asegurar que el acceso solo opere sobre HTTPS con HSTS habilitado.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("AUTH_SURFACE", c, compliance_profile),
+        }
+
+    if c == "ORIGIN_IP_BYPASS_CONFIRMED":
+        origin_ip = evidence.get("origin_ip") or "IP de origen"
+        cdn_provider = evidence.get("waf_cdn_provider") or "CDN/WAF"
+        return {
+            "title": f"Origin IP Bypass Confirmado (Evade {cdn_provider})",
+            "severity": "HIGH",
+            "category": "AUTH_SURFACE",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El servidor de origen ({origin_ip}) respondió directamente a 'GET /' con Host '{target}' "
+                    f"sin pasar por {cdn_provider}, permitiendo evadir reglas WAF y límites de tasa perimetrales."
+                )
+            ),
+            "remediation_steps": [
+                f"Restringir en el firewall / Security Group de '{origin_ip}' los puertos 80/443 exclusivamente a los rangos IP oficiales de {cdn_provider}.",
+                "Habilitar Authenticated Origin Pulls (mTLS) o validar una cabecera secreta inyectada por el CDN en el origen.",
+                "Rotar la IP pública del servidor de origen tras aplicar el bloqueo si estuvo expuesta históricamente en DNS/SPF.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("AUTH_SURFACE", c, compliance_profile),
+        }
+
+    if c == "AUTH_LOCAL_NO_WAF_OR_RATELIMIT":
+        auth_type = evidence.get("auth_type") or "local_only"
+        paths = ", ".join(evidence.get("https_paths") or ["/"])
+        return {
+            "title": "Portal de Login Expuesto Directamente sin WAF/CDN ni Rate Limiting Visible",
+            "severity": "MEDIUM",
+            "category": "AUTH_SURFACE",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' expone autenticación '{auth_type}' sobre HTTPS en [{paths}] "
+                    "sin WAF/CDN visible y sin cabeceras declarativas de rate limiting "
+                    "(señal de postura; no prueba concluyente de ausencia en capa de red)."
+                )
+            ),
+            "remediation_steps": [
+                MEDIUM_AUTH_EXACT_RECOMMENDATION,
+                f"Colocar '{target}' detrás de un WAF/CDN con protección anti-bot y reglas de bloqueo ante intentos repetidos.",
+                "Evaluar migración hacia inicio de sesión exclusivamente SSO (OIDC/SAML) deshabilitando contraseñas locales.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("AUTH_SURFACE", c, compliance_profile),
+        }
+
+    if c == "AUTH_SURFACE_INVENTORY":
+        auth_type = evidence.get("auth_type") or "sso_only"
+        waf_label = evidence.get("waf_cdn_provider") or "sin WAF/CDN visible"
+        panels = ", ".join(evidence.get("detected_panels") or [])
+        sev_default = "LOW" if (panels and auth_type in ("local_only", "hybrid")) else "INFO"
+        return {
+            "title": (
+                f"Inventario de Panel Administrativo Protegido ({panels})"
+                if panels
+                else f"Inventario de Superficie de Autenticación ({auth_type})"
+            ),
+            "severity": _normalize_severity(raw_finding.get("severity"), default=sev_default),
+            "category": "AUTH_SURFACE",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"Se inventarió superficie de autenticación '{auth_type}' sobre HTTPS en '{target}' "
+                    f"(blindaje observado: {waf_label})."
+                )
+            ),
+            "remediation_steps": [
+                f"Mantener inventariada la superficie de autenticación en '{target}' y confirmar que 2FA/MFA siga siendo obligatorio.",
+                "Revisar periódicamente que el panel solo sea accesible para los perfiles autorizados.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("AUTH_SURFACE", c, compliance_profile),
+        }
+
+    # =====================================================================
+    # Reglas existentes (Fases 2-3 y Bloque 2) con compliance_profile dinámico
+    # =====================================================================
 
     if c == "POSSIBLE_DANGLING_IP_TAKEOVER":
         cert_cn = ", ".join(evidence.get("cert_cn") or []) or "desconocido"
@@ -72,10 +340,7 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
                 "Eliminar el registro DNS huérfano en el proveedor DNS o reasignarlo a una IP bajo control exclusivo del tenant.",
                 "Re-ejecutar el escaneo activo de solo lectura para confirmar la eliminación del descalce TLS.",
             ],
-            "compliance_reference": (
-                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) "
-                "y Ley N° 21.719 (Prevención de suplantación y fuga de datos)."
-            ),
+            "compliance_reference": _resolve_compliance_reference("DANGLING_IP", c, compliance_profile),
         }
 
     if c == "EXTERNAL_REDIRECT_TAKEOVER_RISK":
@@ -94,10 +359,7 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
                 f"Confirmar si la redirección hacia '{redir_host}' está autorizada; de no estarlo, eliminar el registro DNS o corregir el virtual host.",
                 "Habilitar monitoreo continuo del perímetro para detectar cambios no autorizados en cabeceras Location.",
             ],
-            "compliance_reference": (
-                "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes y #7 Monitorear en Tiempo Real) "
-                "y Ley N° 21.719 (Resguardo de canales digitales)."
-            ),
+            "compliance_reference": _resolve_compliance_reference("DANGLING_IP", c, compliance_profile),
         }
 
     if c in ("SSL_EXPIRED", "SSL_INVALID", "SSL_EXPIRING_CRITICAL"):
@@ -121,10 +383,7 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
                 "Configurar renovación automática (ACME / Let's Encrypt o gestor de certificados Cloud).",
                 "Verificar la cadena completa de certificados en el puerto 443.",
             ],
-            "compliance_reference": (
-                "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes) "
-                "y Ley N° 21.719 (Seguridad de datos en tránsito)."
-            ),
+            "compliance_reference": _resolve_compliance_reference("SSL_TLS", c, compliance_profile),
         }
 
     if c in ("SSL_DEPRECATED_TLS", "SSL_EXPIRING_SOON", "SSL_CHANGED"):
@@ -150,10 +409,7 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
                 f"Inspeccionar el certificado TLS y protocolos habilitados en '{target}' (exigir TLS 1.2+ / TLS 1.3).",
                 "Planificar la renovación anticipada y validar que el emisor corresponda a una emisión autorizada.",
             ],
-            "compliance_reference": (
-                "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes) "
-                "y Ley N° 21.719 (Cifrado adecuado)."
-            ),
+            "compliance_reference": _resolve_compliance_reference("SSL_TLS", c, compliance_profile),
         }
 
     if c in ("HTTP_SECURITY_HEADERS_MISSING", "HTTP_SERVER_BANNER_EXPOSED"):
@@ -187,9 +443,7 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
                     "Verificar la respuesta HTTP con curl -I para confirmar la supresión de banners.",
                 ]
             ),
-            "compliance_reference": (
-                "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes) y OWASP Secure Headers Best Practices."
-            ),
+            "compliance_reference": _resolve_compliance_reference("SSL_TLS", c, compliance_profile),
         }
 
     if c in (
@@ -235,9 +489,7 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
                 or f"El dominio '{target}' presenta una debilidad de higiene DNS/correo ({c}) que incrementa el riesgo de suplantación."
             ),
             "remediation_steps": remediation_dns,
-            "compliance_reference": (
-                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) — Prevención de suplantación y disponibilidad."
-            ),
+            "compliance_reference": _resolve_compliance_reference("DNS_EXPOSURE", c, compliance_profile),
         }
 
     if c in ("CRITICAL_DB_PORT_EXPOSED", "SSH_PORT_EXPOSED") or any(k in c for k in ("PORT", "RDP", "SMB", "SSH", "SHADOW_AI")):
@@ -276,9 +528,7 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
                     "Exigir autenticación por llave criptográfica y deshabilitar login con contraseña/root.",
                 ]
             ),
-            "compliance_reference": (
-                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) y Ley N° 21.719."
-            ),
+            "compliance_reference": _resolve_compliance_reference("PORT_EXPOSURE", c, compliance_profile),
         }
 
     if any(k in c for k in ("SUBDOMAIN", "SHADOW", "ADMIN_PORTAL")):
@@ -294,21 +544,12 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
                 f"Confirmar el responsable interno del activo '{target}' e incorporarlo al inventario oficial.",
                 "Dar de baja o restringir acceso público si corresponde a un entorno temporal o en desuso.",
             ],
-            "compliance_reference": (
-                "Ley N° 21.663 (Art. 8 Inventario de Activos y 9 Básicos ANCI #1 Actualizar Periódicamente)."
-            ),
+            "compliance_reference": _resolve_compliance_reference("SHADOW_SUBDOMAIN", c, compliance_profile),
         }
 
     # Regla determinista genérica
     inferred_category = _infer_category(c, raw_finding.get("category"))
     inferred_severity = _normalize_severity(raw_finding.get("severity"), default="MEDIUM")
-    compliance_map = {
-        "DANGLING_IP": "Ley N° 21.663 (Art. 8 y 9 Básicos ANCI #5) / Ley N° 21.719.",
-        "SSL_TLS": "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes) / Ley N° 21.719.",
-        "DNS_EXPOSURE": "Ley N° 21.663 (9 Básicos ANCI #5 Asegurar Redes).",
-        "SHADOW_SUBDOMAIN": "Ley N° 21.663 (Art. 8 Inventario y 9 Básicos ANCI #1).",
-        "PORT_EXPOSURE": "Ley N° 21.663 (Art. 8 y 9 Básicos ANCI #5 Asegurar Redes).",
-    }
     return {
         "title": raw_finding.get("title") or f"Hallazgo de Seguridad Perimetral ({c or 'GENERAL'})",
         "severity": inferred_severity,
@@ -321,26 +562,33 @@ def _build_rule_payload(code: str, target: str, evidence: Dict[str, Any], raw_fi
             f"Revisar la evidencia técnica registrada para '{target}' en el portal protegido.",
             "Aplicar controles de endurecimiento y validar la corrección en un nuevo escaneo.",
         ],
-        "compliance_reference": compliance_map[inferred_category],
+        "compliance_reference": _resolve_compliance_reference(inferred_category, c, compliance_profile),
     }
 
 
 def build_deterministic_finding(
     raw_finding: Dict[str, Any],
     tenant_ai_enabled: bool = False,
+    compliance_profile: str = DEFAULT_COMPLIANCE_PROFILE,
 ) -> Dict[str, Any]:
     """Construye un hallazgo estructurado mediante reglas puras de Python.
 
     Garantía Cero IA: cuando tenant_ai_enabled es False, jamás importa ni invoca
     google.genai, core/report_ai.py ni core/cti_notifier.py.
     """
+    profile = normalize_compliance_profile(compliance_profile)
     code = str(raw_finding.get("code") or "PERIMETER_FINDING").strip().upper()
     target = str(raw_finding.get("subdomain") or raw_finding.get("target") or "activo-desconocido").strip()
     evidence = raw_finding.get("evidence") if isinstance(raw_finding.get("evidence"), dict) else {}
 
-    rule_output = _build_rule_payload(code=code, target=target, evidence=evidence, raw_finding=raw_finding)
+    rule_output = _build_rule_payload(
+        code=code,
+        target=target,
+        evidence=evidence,
+        raw_finding=raw_finding,
+        compliance_profile=profile,
+    )
 
-    # Preservamos severidad explícita si viene válida y más específica que el default, o la de la regla
     final_severity = _normalize_severity(
         raw_finding.get("severity") or rule_output["severity"],
         default=rule_output["severity"],
@@ -356,8 +604,154 @@ def build_deterministic_finding(
         "summary": rule_output["deterministic_summary"],
         "remediation_steps": list(rule_output["remediation_steps"]),
         "compliance_reference": rule_output["compliance_reference"],
+        "compliance_profile": profile,
         "evidence": evidence,
         "ai_generated": False,
         "engine_mode": "DETERMINISTIC_ZERO_AI" if not tenant_ai_enabled else "DETERMINISTIC_BASE",
     }
     return result
+
+
+def evaluate_auth_surface_findings(
+    auth_scan_result: Dict[str, Any],
+    compliance_profile: str = DEFAULT_COMPLIANCE_PROFILE,
+    tenant_ai_enabled: bool = False,
+) -> List[Dict[str, Any]]:
+    """Convierte el resultado estructurado de auth_surface_scanner.py en hallazgos deterministas."""
+    if not isinstance(auth_scan_result, dict):
+        return []
+    if auth_scan_result.get("status") == "SKIPPED_WILDCARD":
+        return []
+
+    subdomain = str(auth_scan_result.get("subdomain") or "").strip().lower()
+    if not subdomain:
+        return []
+
+    profile = normalize_compliance_profile(compliance_profile)
+    raw_findings: List[Dict[str, Any]] = []
+
+    has_auth_surface = bool(auth_scan_result.get("auth_surface_detected"))
+    auth_type = str(auth_scan_result.get("auth_type") or "none").lower()
+    exposed_over_http = bool(auth_scan_result.get("exposed_over_http"))
+    basic_auth_detected = bool(auth_scan_result.get("basic_auth_detected"))
+    waf_detected = bool(auth_scan_result.get("waf_cdn_detected"))
+    waf_provider = auth_scan_result.get("waf_cdn_provider")
+    rate_limit_present = bool(auth_scan_result.get("rate_limit_headers_present"))
+    origin_bypass = auth_scan_result.get("origin_ip_bypass") or {}
+    origin_bypass_confirmed = bool(origin_bypass.get("confirmed"))
+    detected_panels = list(auth_scan_result.get("detected_panels") or [])
+    http_paths = list(auth_scan_result.get("http_auth_paths") or [])
+    https_paths = list(auth_scan_result.get("https_auth_paths") or [])
+    basic_auth_paths = list(auth_scan_result.get("basic_auth_paths") or [])
+
+    # 1. HIGH: Login o Basic Auth expuesto sobre HTTP en claro
+    if exposed_over_http and (has_auth_surface or basic_auth_detected):
+        raw_findings.append(
+            {
+                "code": "AUTH_EXPOSED_OVER_HTTP",
+                "severity": "HIGH",
+                "subdomain": subdomain,
+                "evidence": {
+                    "subdomain": subdomain,
+                    "http_paths": http_paths,
+                    "detected_panels": detected_panels,
+                    "auth_type": auth_type,
+                    "enforces_https": bool(auth_scan_result.get("enforces_https")),
+                    "hsts_enabled": bool(auth_scan_result.get("hsts_enabled")),
+                },
+            }
+        )
+
+    # 2. HIGH: HTTP Basic Auth expuesto a internet (incluso sobre HTTPS)
+    if basic_auth_detected:
+        raw_findings.append(
+            {
+                "code": "HTTP_BASIC_AUTH_EXPOSED",
+                "severity": "HIGH",
+                "subdomain": subdomain,
+                "evidence": {
+                    "subdomain": subdomain,
+                    "basic_auth_paths": basic_auth_paths,
+                    "note": "HTTP Basic Auth sin soporte nativo de 2FA",
+                    "exposed_over_http": exposed_over_http,
+                },
+            }
+        )
+
+    # 3. HIGH: Origin IP Bypass confirmado
+    if origin_bypass_confirmed:
+        raw_findings.append(
+            {
+                "code": "ORIGIN_IP_BYPASS_CONFIRMED",
+                "severity": "HIGH",
+                "subdomain": subdomain,
+                "evidence": {
+                    "subdomain": subdomain,
+                    "origin_ip": origin_bypass.get("origin_ip"),
+                    "waf_cdn_provider": waf_provider,
+                    "status_code": origin_bypass.get("status_code"),
+                    "match_reason": origin_bypass.get("match_reason"),
+                },
+            }
+        )
+
+    # 4. MEDIUM: Login local_only o hybrid sobre HTTPS sin WAF/CDN visible ni rate limiting
+    if (
+        has_auth_surface
+        and not exposed_over_http
+        and not basic_auth_detected
+        and auth_type in ("local_only", "hybrid")
+        and not waf_detected
+        and not rate_limit_present
+    ):
+        raw_findings.append(
+            {
+                "code": "AUTH_LOCAL_NO_WAF_OR_RATELIMIT",
+                "severity": "MEDIUM",
+                "subdomain": subdomain,
+                "evidence": {
+                    "subdomain": subdomain,
+                    "auth_type": auth_type,
+                    "https_paths": https_paths,
+                    "detected_panels": detected_panels,
+                    "waf_cdn_status": auth_scan_result.get("waf_cdn_status", "sin WAF/CDN visible"),
+                    "rate_limit_headers_present": False,
+                    "rate_limit_posture_note": auth_scan_result.get("rate_limit_posture_note", ""),
+                },
+            }
+        )
+
+    # 5. INFO / LOW: Inventario de paneles sobre HTTPS con WAF/rate-limit o sso_only
+    elif (
+        has_auth_surface
+        and not exposed_over_http
+        and not basic_auth_detected
+        and (waf_detected or rate_limit_present or auth_type == "sso_only")
+    ):
+        inv_severity = "LOW" if (detected_panels and auth_type in ("local_only", "hybrid")) else "INFO"
+        raw_findings.append(
+            {
+                "code": "AUTH_SURFACE_INVENTORY",
+                "severity": inv_severity,
+                "subdomain": subdomain,
+                "evidence": {
+                    "subdomain": subdomain,
+                    "auth_type": auth_type,
+                    "https_paths": https_paths,
+                    "detected_panels": detected_panels,
+                    "waf_cdn_provider": waf_provider,
+                    "rate_limit_headers_present": rate_limit_present,
+                    "hsts_enabled": bool(auth_scan_result.get("hsts_enabled")),
+                    "sso_providers": list(auth_scan_result.get("sso_providers") or []),
+                },
+            }
+        )
+
+    return [
+        build_deterministic_finding(
+            rf,
+            tenant_ai_enabled=tenant_ai_enabled,
+            compliance_profile=profile,
+        )
+        for rf in raw_findings
+    ]

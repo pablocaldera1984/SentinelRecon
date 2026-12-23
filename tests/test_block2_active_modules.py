@@ -364,7 +364,11 @@ def test_critical_ports_exposed_detects_mysql_critical_ssh_high_and_deduplicates
 
 def test_active_scan_zero_ai_blocks_pending_and_persists_5_modules_diff_and_dashboard():
     fake_db = FakeFirestore()
-    fake_db.store["tenants/agencia_piloto"] = {"name": "Agencia Piloto", "ai_enabled": False}
+    fake_db.store["tenants/agencia_piloto"] = {
+        "name": "Agencia Piloto",
+        "ai_enabled": False,
+        "compliance_profile": "CL_ANCI",
+    }
     fake_db.store["tenants/agencia_piloto/domains/pending_cl"] = {
         "domain_id": "pending_cl",
         "fqdn": "pending.cl",
@@ -470,6 +474,7 @@ def test_active_scan_zero_ai_blocks_pending_and_persists_5_modules_diff_and_dash
          patch("services.orchestrator.scan_dns_email", new_callable=AsyncMock, return_value={}), \
          patch("services.orchestrator.get_ssl_certificate_info", return_value={"has_ssl": True}), \
          patch("services.orchestrator.check_dangling_ip", return_value={"subdomain": "ejemplo.cl", "alert": False, "findings": []}), \
+         patch("services.orchestrator.scan_auth_surface_batch", new_callable=AsyncMock, return_value={}), \
          patch("services.orchestrator.run_active_checks_suite", new_callable=AsyncMock, return_value=fake_active_suite):
         # 1. Dominio PENDING sigue bloqueado con 403
         pending_resp = client.post("/api/v1/scans/pending_cl/active", headers=_auth_headers())

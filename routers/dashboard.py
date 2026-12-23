@@ -8,7 +8,7 @@ from firebase_admin import firestore
 
 from core.firebase_client import get_firestore_client
 from core.security import UserContext, get_current_user_context
-from services.deterministic_engine import is_ai_allowed
+from services.deterministic_engine import get_tenant_compliance_profile, is_ai_allowed
 
 router = APIRouter(prefix="/api/v1/dashboard", tags=["Dashboard"])
 
@@ -84,10 +84,12 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
             open_findings_by_severity[sev] += 1
 
     ai_enabled = is_ai_allowed(db, user.tenant_id)
+    compliance_profile = get_tenant_compliance_profile(db, user.tenant_id)
 
     return {
         "tenant_id": user.tenant_id,
         "ai_enabled": ai_enabled,
+        "compliance_profile": compliance_profile,
         "domains": {
             "total": domains_total,
             "verified": domains_verified,

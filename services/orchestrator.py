@@ -6,13 +6,19 @@ from typing import Any, Dict, List, Set
 
 from firebase_admin import firestore
 
+from modules.auth_surface_scanner import scan_auth_surface_batch
 from modules.dangling_ip_checker import check_dangling_ip
 from modules.dns_scanner import scan_dns_email
 from modules.passive_subdomain_scanner import run_deep_passive_enumeration
 from modules.web_scanner import get_ssl_certificate_info
 from services.active_checks import run_active_checks_suite
 from services.audit_logger import log_audit_event
-from services.deterministic_engine import build_deterministic_finding, is_ai_allowed
+from services.deterministic_engine import (
+    build_deterministic_finding,
+    evaluate_auth_surface_findings,
+    get_tenant_compliance_profile,
+    is_ai_allowed,
+)
 from services.diff_engine import compute_perimeter_diff, persist_perimeter_diff_events
 
 
@@ -197,8 +203,9 @@ async def run_active_readonly_scan(
     if not fqdn:
         raise ValueError("DOMAIN_MISSING_FQDN")
 
-    # Guardián Cero IA por tenant
+    # Guardián Cero IA y perfil normativo multi-país por tenant
     tenant_ai_enabled = is_ai_allowed(db, tenant_id)
+    tenant_compliance_profile = get_tenant_compliance_profile(db, tenant_id)
 
     # Recopilar todos los dominios raíz del tenant para evitar falsos positivos entre marcas propias
     tenant_root_domains_set: Set[str] = {fqdn}
@@ -262,7 +269,19 @@ async def run_active_readonly_scan(
         run_active_checks_suite(fqdn=fqdn, non_wildcard_assets=non_wildcard_assets),
     )
 
-    # Guardar resumen SSL por activo no-wildcard en tenants/{tenant_id}/assets
+    # Fase A: Superficie de Autenticación, WAF/Rate-Limit y Origin IP Bypass (solo no-wildcard)
+    spf_record = (
+        ((active_checks_res or {}).get("email_dns") or {}).get("spf") or {}
+    ).get("record")
+    if not spf_record and isinstance(dns_posture, dict):
+        spf_record = (dns_posture.get("spf") or {}).get("record")
+
+    auth_surface_by_sub = await scan_auth_surface_batch(
+        non_wildcard_assets=non_wildcard_assets,
+        spf_record=spf_record,
+    )
+
+    # Guardar resumen SSL y Auth Surface por activo no-wildcard en tenants/{tenant_id}/assets
     assets_col = tenant_ref.collection("assets")
     ssl_by_sub = (active_checks_res or {}).get("ssl_by_subdomain") or {}
     for sub, ssl_summary in ssl_by_sub.items():
@@ -285,7 +304,23 @@ async def run_active_readonly_scan(
                 merge=True,
             )
 
-    # Recopilar hallazgos crudos de Dangling IP + 5 módulos activos y pasarlos por motor determinista
+    for sub, auth_summary in (auth_surface_by_sub or {}).items():
+        if not isinstance(auth_summary, dict) or auth_summary.get("status") == "SKIPPED_WILDCARD":
+            continue
+        asset_id = _make_asset_id(sub)
+        assets_col.document(asset_id).set(
+            {
+                "asset_id": asset_id,
+                "domain_id": domain_id,
+                "root_domain": fqdn,
+                "subdomain": sub,
+                "is_wildcard": False,
+                "auth_surface": auth_summary,
+            },
+            merge=True,
+        )
+
+    # Recopilar hallazgos crudos de Dangling IP + 5 módulos activos + Fase A Auth Surface
     all_raw_findings: List[Dict[str, Any]] = []
     for res in dangling_results:
         if not res.get("alert"):
@@ -297,15 +332,29 @@ async def run_active_readonly_scan(
     for raw_finding in (active_checks_res or {}).get("raw_findings") or []:
         all_raw_findings.append(raw_finding)
 
+    enriched_findings_batch: List[Dict[str, Any]] = [
+        build_deterministic_finding(
+            raw_finding,
+            tenant_ai_enabled=tenant_ai_enabled,
+            compliance_profile=tenant_compliance_profile,
+        )
+        for raw_finding in all_raw_findings
+    ]
+
+    for auth_summary in (auth_surface_by_sub or {}).values():
+        enriched_findings_batch.extend(
+            evaluate_auth_surface_findings(
+                auth_summary,
+                compliance_profile=tenant_compliance_profile,
+                tenant_ai_enabled=tenant_ai_enabled,
+            )
+        )
+
     findings_col = tenant_ref.collection("findings")
     recorded_findings: List[Dict[str, Any]] = []
     seen_finding_ids: Set[str] = set()
 
-    for raw_finding in all_raw_findings:
-        enriched = build_deterministic_finding(
-            raw_finding,
-            tenant_ai_enabled=tenant_ai_enabled,
-        )
+    for enriched in enriched_findings_batch:
         sub = enriched["subdomain"]
         code = enriched["code"]
         asset_id = _make_asset_id(sub)
@@ -335,6 +384,7 @@ async def run_active_readonly_scan(
             "summary": enriched["summary"],
             "remediation_steps": enriched["remediation_steps"],
             "compliance_reference": enriched["compliance_reference"],
+            "compliance_profile": enriched["compliance_profile"],
             "evidence": ev,
             "ai_generated": enriched["ai_generated"],
             "status": "OPEN",
@@ -352,12 +402,13 @@ async def run_active_readonly_scan(
                 "deterministic_summary": enriched["deterministic_summary"],
                 "remediation_steps": enriched["remediation_steps"],
                 "compliance_reference": enriched["compliance_reference"],
+                "compliance_profile": enriched["compliance_profile"],
                 "evidence": ev,
                 "ai_generated": enriched["ai_generated"],
             }
         )
 
-    # Construir snapshot actual con postura SSL actualizada por activo para Diff Engine
+    # Construir snapshot actual con postura SSL y Auth Surface actualizada para Diff Engine
     current_assets_for_diff: List[Dict[str, Any]] = []
     seen_diff_subs: Set[str] = set()
     for asset in previous_assets:
@@ -367,6 +418,8 @@ async def run_active_readonly_scan(
             copy_asset["ssl_certificate"] = ssl_by_sub[sub_norm]
         elif sub_norm == fqdn and isinstance(ssl_posture, dict):
             copy_asset["ssl_certificate"] = ssl_posture
+        if sub_norm in (auth_surface_by_sub or {}):
+            copy_asset["auth_surface"] = auth_surface_by_sub[sub_norm]
         seen_diff_subs.add(sub_norm)
         current_assets_for_diff.append(copy_asset)
 
@@ -376,14 +429,15 @@ async def run_active_readonly_scan(
             if fqdn in ssl_by_sub and ssl_by_sub[fqdn].get("has_ssl")
             else (ssl_posture if isinstance(ssl_posture, dict) else {})
         )
-        current_assets_for_diff.append(
-            {
-                "subdomain": fqdn,
-                "dns_active": True,
-                "is_wildcard": False,
-                "ssl_certificate": root_ssl,
-            }
-        )
+        root_asset_entry: Dict[str, Any] = {
+            "subdomain": fqdn,
+            "dns_active": True,
+            "is_wildcard": False,
+            "ssl_certificate": root_ssl,
+        }
+        if fqdn in (auth_surface_by_sub or {}):
+            root_asset_entry["auth_surface"] = auth_surface_by_sub[fqdn]
+        current_assets_for_diff.append(root_asset_entry)
 
     diff_events = compute_perimeter_diff(
         previous_assets=previous_assets,
@@ -428,6 +482,7 @@ async def run_active_readonly_scan(
         "domain_id": domain_id,
         "fqdn": fqdn,
         "ai_enabled": tenant_ai_enabled,
+        "compliance_profile": tenant_compliance_profile,
         "checked_targets_count": len(non_wildcard_targets),
         "skipped_wildcard_count": len(skipped_wildcards),
         "findings_count": len(recorded_findings),
@@ -442,5 +497,6 @@ async def run_active_readonly_scan(
             "ports": (active_checks_res or {}).get("ports") or {},
             "ssl_by_subdomain": ssl_by_sub,
             "http_headers_by_subdomain": (active_checks_res or {}).get("http_headers_by_subdomain") or {},
+            "auth_surface_by_subdomain": auth_surface_by_sub,
         },
     }

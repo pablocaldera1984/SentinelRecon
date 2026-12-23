@@ -133,15 +133,26 @@ def test_deterministic_engine_zero_ai_never_invokes_genai():
 
     with patch("google.genai.Client") as mock_genai_client:
         result = build_deterministic_finding(raw_finding, tenant_ai_enabled=False)
+        result_cl = build_deterministic_finding(
+            raw_finding,
+            tenant_ai_enabled=False,
+            compliance_profile="CL_ANCI",
+        )
 
     mock_genai_client.assert_not_called()
     assert result["severity"] == "HIGH"
     assert result["category"] == "DANGLING_IP"
     assert result["ai_generated"] is False
+    assert result["compliance_profile"] == "GLOBAL"
     assert result["title"]
     assert "legacy.ejemplo.cl" in result["deterministic_summary"]
     assert len(result["remediation_steps"]) >= 2
-    assert "21.663" in result["compliance_reference"] or "21.719" in result["compliance_reference"]
+    assert "OWASP" in result["compliance_reference"] or "NIST" in result["compliance_reference"]
+    assert "21.663" not in result["compliance_reference"]
+    assert "21.719" not in result["compliance_reference"]
+    assert "ANCI" not in result["compliance_reference"]
+    assert result_cl["compliance_profile"] == "CL_ANCI"
+    assert "21.663" in result_cl["compliance_reference"] or "21.719" in result_cl["compliance_reference"]
 
 
 # =====================================================================

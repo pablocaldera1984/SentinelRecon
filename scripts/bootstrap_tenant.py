@@ -14,6 +14,11 @@ if str(ROOT_DIR) not in sys.path:
 
 from firebase_admin import auth, firestore
 from core.firebase_client import get_firestore_client
+from services.deterministic_engine import (
+    DEFAULT_COMPLIANCE_PROFILE,
+    VALID_COMPLIANCE_PROFILES,
+    normalize_compliance_profile,
+)
 
 
 def bootstrap_tenant(
@@ -22,11 +27,13 @@ def bootstrap_tenant(
     email: str,
     tenant_role: str = "admin",
     ai_enabled: bool = False,
+    compliance_profile: str = DEFAULT_COMPLIANCE_PROFILE,
 ) -> Dict[str, Any]:
     clean_tenant_id = tenant_id.strip()
     clean_name = name.strip()
     clean_email = email.strip().lower()
     clean_tenant_role = tenant_role.strip()
+    clean_compliance_profile = normalize_compliance_profile(compliance_profile)
 
     if not clean_tenant_id or "/" in clean_tenant_id:
         raise ValueError("tenant_id inválido: no puede estar vacío ni contener '/'.")
@@ -42,6 +49,7 @@ def bootstrap_tenant(
     tenant_payload = {
         "name": clean_name,
         "ai_enabled": bool(ai_enabled),
+        "compliance_profile": clean_compliance_profile,
         "status": "ACTIVE",
         "created_at": firestore.SERVER_TIMESTAMP,
     }
@@ -58,6 +66,7 @@ def bootstrap_tenant(
         "tenant_id": clean_tenant_id,
         "name": clean_name,
         "ai_enabled": bool(ai_enabled),
+        "compliance_profile": clean_compliance_profile,
         "uid": user.uid,
         "email": user.email,
         "claims": claims,
@@ -84,6 +93,12 @@ def parse_args() -> argparse.Namespace:
         default=False,
         help="Activa análisis cognitivo con IA para el tenant (default: False)",
     )
+    parser.add_argument(
+        "--compliance-profile",
+        choices=list(VALID_COMPLIANCE_PROFILES),
+        default=DEFAULT_COMPLIANCE_PROFILE,
+        help="Perfil normativo del tenant: GLOBAL, US_NIST_SOC2 o CL_ANCI (default: GLOBAL)",
+    )
     return parser.parse_args()
 
 
@@ -97,6 +112,7 @@ def main() -> int:
             email=args.email,
             tenant_role=args.tenant_role,
             ai_enabled=args.ai_enabled,
+            compliance_profile=args.compliance_profile,
         )
     except auth.UserNotFoundError:
         print(f"[ERROR] Usuario no encontrado en Firebase Auth: {args.email}", file=sys.stderr)
