@@ -1,17 +1,27 @@
 # services/orchestrator.py
-"""Orquestador que separa estrictamente el modo Pasivo OSINT del modo Activo de Solo Lectura."""
+"""Orquestador que separa estrictamente el modo Pasivo OSINT del modo Activo de Solo Lectura
+e integra el ciclo de vida determinista con Histéresis 2-de-2 y Auto-Cierre (Fase B).
+"""
 import asyncio
 import re
-from typing import Any, Dict, List, Set
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from firebase_admin import firestore
 
-from modules.auth_surface_scanner import scan_auth_surface_batch
+from modules.auth_surface_scanner import scan_auth_surface, scan_auth_surface_batch
 from modules.dangling_ip_checker import check_dangling_ip
 from modules.dns_scanner import scan_dns_email
 from modules.passive_subdomain_scanner import run_deep_passive_enumeration
 from modules.web_scanner import get_ssl_certificate_info
-from services.active_checks import run_active_checks_suite
+from services.active_checks import (
+    check_critical_ports_exposed,
+    check_domain_rdap_expiration,
+    check_email_dns_posture,
+    check_http_security_headers,
+    inspect_asset_ssl_tls,
+    run_active_checks_suite,
+)
 from services.audit_logger import log_audit_event
 from services.deterministic_engine import (
     build_deterministic_finding,
@@ -19,7 +29,37 @@ from services.deterministic_engine import (
     get_tenant_compliance_profile,
     is_ai_allowed,
 )
-from services.diff_engine import compute_perimeter_diff, persist_perimeter_diff_events
+from services.diff_engine import (
+    LIFECYCLE_CONFIRMED,
+    LIFECYCLE_DISCARDED_TRANSIENT,
+    LIFECYCLE_PENDING,
+    apply_reverification_outcome,
+    build_finding_key_from_dict,
+    compute_perimeter_diff,
+    is_pending_ready_for_reverification,
+    persist_perimeter_diff_events,
+    reconcile_findings_lifecycle,
+)
+from services.notifier import send_zero_exposure_alert
+
+_SEVERITY_RANK = {
+    "CRITICAL": 4,
+    "HIGH": 3,
+    "MEDIUM": 2,
+    "LOW": 1,
+}
+
+
+def _pick_highest_severity(severities: List[str]) -> str:
+    best = "HIGH"
+    best_rank = 0
+    for raw in severities:
+        sev = str(raw or "").strip().upper()
+        rank = _SEVERITY_RANK.get(sev, 0)
+        if rank > best_rank:
+            best_rank = rank
+            best = sev
+    return best if best_rank > 0 else "HIGH"
 
 
 def _make_asset_id(subdomain: str) -> str:
@@ -59,6 +99,35 @@ def _load_domain_assets(tenant_ref: Any, domain_id: str, fqdn: str) -> List[Dict
     except Exception:
         pass
     return assets
+
+
+def _load_domain_findings(tenant_ref: Any, domain_id: str, fqdn: str) -> List[Dict[str, Any]]:
+    findings: List[Dict[str, Any]] = []
+    try:
+        for snap in tenant_ref.collection("findings").stream():
+            info = snap.to_dict() or {}
+            doc_domain_id = info.get("domain_id")
+            doc_root = (info.get("root_domain") or "").strip().lower().rstrip(".")
+            if doc_domain_id == domain_id or (not doc_domain_id and doc_root == fqdn):
+                entry = dict(info)
+                entry["doc_id"] = snap.id
+                entry.setdefault("finding_id", snap.id)
+                findings.append(entry)
+    except Exception:
+        pass
+    return findings
+
+
+def _sanitize_finding_for_firestore(doc: Dict[str, Any], include_detected_ts: bool = False) -> Dict[str, Any]:
+    """Elimina banderas efímeras de reconciliación antes de persistir en Firestore."""
+    out = {
+        k: v
+        for k, v in doc.items()
+        if k not in ("doc_id", "just_confirmed", "notifiable")
+    }
+    if include_detected_ts:
+        out["detected_at"] = firestore.SERVER_TIMESTAMP
+    return out
 
 
 async def run_passive_scan(
@@ -182,6 +251,7 @@ async def run_active_readonly_scan(
     tenant_id: str,
     domain_id: str,
     actor: str = "system",
+    now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Ejecuta chequeos activos de solo lectura únicamente sobre dominios VERIFIED y activos no-wildcard."""
     tenant_ref = db.collection("tenants").document(tenant_id)
@@ -192,7 +262,7 @@ async def run_active_readonly_scan(
 
     domain_data = domain_snap.to_dict() or {}
 
-    # Bloqueo estricto de propiedad verificada
+    # Bloqueo estricto de propiedad verificada (Invariante #3)
     if (
         domain_data.get("verification_status") != "VERIFIED"
         or domain_data.get("active_scan_enabled") is not True
@@ -221,6 +291,8 @@ async def run_active_readonly_scan(
 
     # Recopilar activos descubiertos de este dominio separando wildcards
     previous_assets = _load_domain_assets(tenant_ref, domain_id, fqdn)
+    existing_findings = _load_domain_findings(tenant_ref, domain_id, fqdn)
+
     non_wildcard_targets: List[str] = []
     non_wildcard_assets: List[Dict[str, Any]] = []
     skipped_wildcards: List[str] = []
@@ -332,83 +404,77 @@ async def run_active_readonly_scan(
     for raw_finding in (active_checks_res or {}).get("raw_findings") or []:
         all_raw_findings.append(raw_finding)
 
-    enriched_findings_batch: List[Dict[str, Any]] = [
-        build_deterministic_finding(
+    enriched_findings_batch: List[Dict[str, Any]] = []
+    for raw_finding in all_raw_findings:
+        enriched = build_deterministic_finding(
             raw_finding,
             tenant_ai_enabled=tenant_ai_enabled,
             compliance_profile=tenant_compliance_profile,
         )
-        for raw_finding in all_raw_findings
-    ]
+        enriched["domain_id"] = domain_id
+        enriched["root_domain"] = fqdn
+        enriched_findings_batch.append(enriched)
 
     for auth_summary in (auth_surface_by_sub or {}).values():
-        enriched_findings_batch.extend(
-            evaluate_auth_surface_findings(
-                auth_summary,
-                compliance_profile=tenant_compliance_profile,
-                tenant_ai_enabled=tenant_ai_enabled,
-            )
-        )
+        for enriched in evaluate_auth_surface_findings(
+            auth_summary,
+            compliance_profile=tenant_compliance_profile,
+            tenant_ai_enabled=tenant_ai_enabled,
+        ):
+            enriched["domain_id"] = domain_id
+            enriched["root_domain"] = fqdn
+            enriched_findings_batch.append(enriched)
+
+    # Fase B: Deduplicación canónica SHA256 + Histéresis 2-de-2 + Auto-Cierre
+    lifecycle_res = reconcile_findings_lifecycle(
+        tenant_id=tenant_id,
+        domain_id=domain_id,
+        existing_findings=existing_findings,
+        current_findings=enriched_findings_batch,
+        now_utc=now_utc,
+    )
 
     findings_col = tenant_ref.collection("findings")
+    for doc in lifecycle_res["upserts"]:
+        doc_id = str(doc.get("doc_id") or doc.get("finding_key") or doc.get("finding_id"))
+        persisted = _sanitize_finding_for_firestore(doc, include_detected_ts=True)
+        persisted["finding_id"] = doc_id
+        persisted["domain_id"] = domain_id
+        persisted["root_domain"] = fqdn
+        findings_col.document(doc_id).set(persisted, merge=True)
+
     recorded_findings: List[Dict[str, Any]] = []
-    seen_finding_ids: Set[str] = set()
-
-    for enriched in enriched_findings_batch:
-        sub = enriched["subdomain"]
-        code = enriched["code"]
-        asset_id = _make_asset_id(sub)
-
-        # Incluir IP/puerto en ID si corresponde a hallazgo de puerto expuesto para evitar colisiones
-        port_suffix = ""
-        ev = enriched.get("evidence") or {}
-        if ev.get("ip") and ev.get("port"):
-            clean_ip_slug = _make_asset_id(str(ev["ip"]))
-            port_suffix = f"__{clean_ip_slug}_{ev['port']}"
-
-        finding_id = f"{domain_id}__{asset_id}__{code.lower()}{port_suffix}"
-        if finding_id in seen_finding_ids:
-            continue
-        seen_finding_ids.add(finding_id)
-
-        finding_doc = {
-            "finding_id": finding_id,
-            "domain_id": domain_id,
-            "root_domain": fqdn,
-            "subdomain": sub,
-            "code": code,
-            "title": enriched["title"],
-            "severity": enriched["severity"],
-            "category": enriched["category"],
-            "deterministic_summary": enriched["deterministic_summary"],
-            "summary": enriched["summary"],
-            "remediation_steps": enriched["remediation_steps"],
-            "compliance_reference": enriched["compliance_reference"],
-            "compliance_profile": enriched["compliance_profile"],
-            "evidence": ev,
-            "ai_generated": enriched["ai_generated"],
-            "status": "OPEN",
-            "detected_at": firestore.SERVER_TIMESTAMP,
-        }
-        findings_col.document(finding_id).set(finding_doc, merge=True)
+    for item in lifecycle_res["active_findings"]:
         recorded_findings.append(
             {
-                "finding_id": finding_id,
-                "subdomain": sub,
-                "code": code,
-                "title": enriched["title"],
-                "severity": enriched["severity"],
-                "category": enriched["category"],
-                "deterministic_summary": enriched["deterministic_summary"],
-                "remediation_steps": enriched["remediation_steps"],
-                "compliance_reference": enriched["compliance_reference"],
-                "compliance_profile": enriched["compliance_profile"],
-                "evidence": ev,
-                "ai_generated": enriched["ai_generated"],
+                "finding_id": item["finding_id"],
+                "finding_key": item["finding_key"],
+                "canonical_asset": item["canonical_asset"],
+                "proof_key": item["proof_key"],
+                "subdomain": item["subdomain"],
+                "code": item["code"],
+                "title": item["title"],
+                "severity": item["severity"],
+                "category": item["category"],
+                "deterministic_summary": item["deterministic_summary"],
+                "remediation_steps": item["remediation_steps"],
+                "compliance_reference": item["compliance_reference"],
+                "compliance_profile": item["compliance_profile"],
+                "evidence": item.get("evidence") or {},
+                "ai_generated": item["ai_generated"],
+                "status": item["status"],
+                "lifecycle_status": item["lifecycle_status"],
+                "first_seen_at": item.get("first_seen_at"),
+                "pending_since": item.get("pending_since"),
+                "confirmed_at": item.get("confirmed_at"),
+                "consecutive_clean_scans": item.get("consecutive_clean_scans", 0),
+                "just_confirmed": bool(item.get("just_confirmed", False)),
+                "notifiable": bool(item.get("notifiable", False)),
             }
         )
 
     # Construir snapshot actual con postura SSL y Auth Surface actualizada para Diff Engine
+    previous_assets_for_diff: List[Dict[str, Any]] = list(previous_assets)
     current_assets_for_diff: List[Dict[str, Any]] = []
     seen_diff_subs: Set[str] = set()
     for asset in previous_assets:
@@ -424,6 +490,13 @@ async def run_active_readonly_scan(
         current_assets_for_diff.append(copy_asset)
 
     if fqdn not in seen_diff_subs:
+        previous_assets_for_diff.append(
+            {
+                "subdomain": fqdn,
+                "dns_active": True,
+                "is_wildcard": False,
+            }
+        )
         root_ssl = (
             ssl_by_sub[fqdn]
             if fqdn in ssl_by_sub and ssl_by_sub[fqdn].get("has_ssl")
@@ -439,15 +512,16 @@ async def run_active_readonly_scan(
             root_asset_entry["auth_surface"] = auth_surface_by_sub[fqdn]
         current_assets_for_diff.append(root_asset_entry)
 
-    diff_events = compute_perimeter_diff(
-        previous_assets=previous_assets,
+    perimeter_diff_events = compute_perimeter_diff(
+        previous_assets=previous_assets_for_diff,
         current_assets=current_assets_for_diff,
         new_findings=recorded_findings,
     )
+    all_diff_events = perimeter_diff_events + lifecycle_res["lifecycle_events"]
     persist_perimeter_diff_events(
         db=db,
         tenant_id=tenant_id,
-        diff_events=diff_events,
+        diff_events=all_diff_events,
         actor=actor,
         domain_id=domain_id,
     )
@@ -472,7 +546,10 @@ async def run_active_readonly_scan(
             "checked_targets_count": len(non_wildcard_targets),
             "skipped_wildcard_count": len(skipped_wildcards),
             "findings_count": len(recorded_findings),
-            "diff_events_count": len(diff_events),
+            "pending_confirmation_count": len(lifecycle_res["newly_pending"]),
+            "confirmed_count": len(lifecycle_res["newly_confirmed"]),
+            "auto_resolved_count": len(lifecycle_res["auto_resolved"]),
+            "diff_events_count": len(all_diff_events),
             "finding_codes": sorted(list({f["code"] for f in recorded_findings})),
         },
     )
@@ -486,8 +563,12 @@ async def run_active_readonly_scan(
         "checked_targets_count": len(non_wildcard_targets),
         "skipped_wildcard_count": len(skipped_wildcards),
         "findings_count": len(recorded_findings),
-        "diff_events_count": len(diff_events),
-        "diff_events": diff_events,
+        "pending_confirmation_count": len(lifecycle_res["newly_pending"]),
+        "confirmed_count": len(lifecycle_res["newly_confirmed"]),
+        "auto_resolved_count": len(lifecycle_res["auto_resolved"]),
+        "discarded_transient_count": len(lifecycle_res["discarded_transient"]),
+        "diff_events_count": len(all_diff_events),
+        "diff_events": all_diff_events,
         "findings": recorded_findings,
         "dns_posture": dns_posture,
         "ssl_certificate": ssl_posture,
@@ -499,4 +580,377 @@ async def run_active_readonly_scan(
             "http_headers_by_subdomain": (active_checks_res or {}).get("http_headers_by_subdomain") or {},
             "auth_surface_by_subdomain": auth_surface_by_sub,
         },
+    }
+
+
+# =====================================================================
+# Fase B: Re-Verificación Focalizada de Hallazgos en PENDING_CONFIRMATION
+# =====================================================================
+
+async def _recheck_single_pending_finding(
+    tenant_id: str,
+    finding_doc: Dict[str, Any],
+    domain_fqdn: str,
+    tenant_root_domains: List[str],
+    tenant_assets: List[Dict[str, Any]],
+    compliance_profile: str,
+    tenant_ai_enabled: bool,
+) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """Re-evalúa únicamente el chequeo y activo específicos de un hallazgo en PENDING_CONFIRMATION."""
+    code = str(finding_doc.get("code") or "").strip().upper()
+    target_sub = str(finding_doc.get("subdomain") or domain_fqdn).strip().lower().rstrip(".")
+    ev = finding_doc.get("evidence") if isinstance(finding_doc.get("evidence"), dict) else {}
+
+    target_key = str(finding_doc.get("finding_key") or "").strip()
+    if not target_key:
+        target_key, _, _ = build_finding_key_from_dict(tenant_id, finding_doc)
+
+    # Invariante #3: jamás enviar tráfico a un activo marcado Wildcard DNS
+    for asset in tenant_assets:
+        a_sub = str(asset.get("subdomain") or "").strip().lower().rstrip(".")
+        if a_sub == target_sub and asset.get("is_wildcard") is True:
+            return False, None
+
+    rechecked_enriched: List[Dict[str, Any]] = []
+
+    if code in ("POSSIBLE_DANGLING_IP_TAKEOVER", "EXTERNAL_REDIRECT_TAKEOVER_RISK"):
+        dangling_res = await asyncio.to_thread(check_dangling_ip, target_sub, tenant_root_domains, False)
+        for rf in dangling_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    {**rf, "subdomain": target_sub},
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code in ("CRITICAL_DB_PORT_EXPOSED", "SSH_PORT_EXPOSED"):
+        target_ip = str(ev.get("ip") or "").strip()
+        if not target_ip:
+            for asset in tenant_assets:
+                a_sub = str(asset.get("subdomain") or "").strip().lower().rstrip(".")
+                if a_sub == target_sub and asset.get("ips"):
+                    target_ip = str(asset["ips"][0]).strip()
+                    break
+        if target_ip:
+            ports_res = await asyncio.to_thread(check_critical_ports_exposed, {target_ip: [target_sub]})
+            for rf in ports_res.get("findings") or []:
+                rechecked_enriched.append(
+                    build_deterministic_finding(
+                        rf,
+                        tenant_ai_enabled=tenant_ai_enabled,
+                        compliance_profile=compliance_profile,
+                    )
+                )
+    elif code in ("SSL_EXPIRED", "SSL_EXPIRING_CRITICAL", "SSL_EXPIRING_SOON", "SSL_DEPRECATED_TLS"):
+        ssl_res = await asyncio.to_thread(inspect_asset_ssl_tls, target_sub)
+        for rf in ssl_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code in (
+        "SPF_MISSING",
+        "SPF_PERMISSIVE",
+        "DMARC_MISSING",
+        "DMARC_POLICY_NONE",
+        "CAA_MISSING",
+        "DNSSEC_DISABLED",
+    ):
+        dns_res = await asyncio.to_thread(check_email_dns_posture, domain_fqdn)
+        for rf in dns_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code in ("DOMAIN_EXPIRING_HIGH", "DOMAIN_EXPIRING_MEDIUM"):
+        rdap_res = await asyncio.to_thread(check_domain_rdap_expiration, domain_fqdn)
+        for rf in rdap_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code in ("HTTP_SECURITY_HEADERS_MISSING", "HTTP_SERVER_BANNER_EXPOSED"):
+        hdr_res = await asyncio.to_thread(check_http_security_headers, target_sub)
+        for rf in hdr_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code in (
+        "AUTH_EXPOSED_OVER_HTTP",
+        "HTTP_BASIC_AUTH_EXPOSED",
+        "ORIGIN_IP_BYPASS_CONFIRMED",
+        "AUTH_LOCAL_NO_WAF_OR_RATELIMIT",
+        "AUTH_SURFACE_INVENTORY",
+    ):
+        tenant_ips: List[str] = []
+        edge_ips: Set[str] = set()
+        for asset in tenant_assets:
+            if asset.get("is_wildcard") is True:
+                continue
+            a_sub = str(asset.get("subdomain") or "").strip().lower().rstrip(".")
+            for ip in asset.get("ips") or []:
+                clean_ip = str(ip or "").strip()
+                if not clean_ip:
+                    continue
+                if clean_ip not in tenant_ips:
+                    tenant_ips.append(clean_ip)
+                if a_sub == target_sub:
+                    edge_ips.add(clean_ip)
+        origin_ev_ip = str(ev.get("origin_ip") or "").strip()
+        if origin_ev_ip and origin_ev_ip not in tenant_ips:
+            tenant_ips.insert(0, origin_ev_ip)
+
+        auth_res = await asyncio.to_thread(
+            scan_auth_surface,
+            target_sub,
+            False,
+            tenant_ips,
+            None,
+            None,
+            edge_ips,
+        )
+        rechecked_enriched.extend(
+            evaluate_auth_surface_findings(
+                auth_res,
+                compliance_profile=compliance_profile,
+                tenant_ai_enabled=tenant_ai_enabled,
+            )
+        )
+
+    for candidate in rechecked_enriched:
+        cand_key, _, _ = build_finding_key_from_dict(tenant_id, candidate)
+        if cand_key == target_key:
+            return True, candidate.get("evidence")
+
+    return False, None
+
+
+async def reverify_pending_findings(
+    db: Any,
+    tenant_id: Optional[str] = None,
+    min_age_seconds: Optional[int] = None,
+    force: bool = False,
+    notify: bool = True,
+    actor: str = "reverify-worker",
+    now_utc: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Re-evalúa únicamente los hallazgos en PENDING_CONFIRMATION (Histéresis 2-de-2).
+
+    - Si la segunda verificación confirma -> promueve a CONFIRMED, persiste audit_log
+      y despacha alerta 'Cero Exposición'.
+    - Si sale limpia -> descarta como DISCARDED_TRANSIENT sin notificar.
+    """
+    checked = 0
+    confirmed = 0
+    discarded = 0
+    skipped_too_recent = 0
+    skipped_unverified_domain = 0
+    alerts_sent = 0
+    errors: List[Dict[str, Any]] = []
+    confirmed_details: List[Dict[str, Any]] = []
+
+    if tenant_id:
+        t_snap = db.collection("tenants").document(tenant_id).get()
+        tenant_entries = [(tenant_id, t_snap.to_dict() or {})] if t_snap.exists else []
+    else:
+        tenant_entries = [
+            (snap.id, snap.to_dict() or {})
+            for snap in db.collection("tenants").stream()
+        ]
+
+    for tid, t_data in tenant_entries:
+        t_status = str(t_data.get("status") or "ACTIVE").strip().upper()
+        if t_status != "ACTIVE":
+            continue
+
+        tenant_ref = db.collection("tenants").document(tid)
+        tenant_name = str(t_data.get("name") or tid)
+        tenant_ai_enabled = is_ai_allowed(db, tid)
+        tenant_compliance_profile = get_tenant_compliance_profile(db, tid)
+        recipients = {
+            "phone": str(t_data.get("alert_phone") or t_data.get("phone") or "").strip(),
+            "email": str(t_data.get("alert_email") or t_data.get("email") or "").strip(),
+        }
+
+        # Cargar dominios y activos del tenant para validación DNS TXT y pool de contexto
+        domains_by_id: Dict[str, Dict[str, Any]] = {}
+        tenant_root_domains_set: Set[str] = set()
+        forbidden_tokens: Set[str] = set()
+        try:
+            for d_snap in tenant_ref.collection("domains").stream():
+                d_info = d_snap.to_dict() or {}
+                domains_by_id[d_snap.id] = d_info
+                d_fqdn = str(d_info.get("fqdn") or "").strip().lower().rstrip(".")
+                if d_fqdn:
+                    tenant_root_domains_set.add(d_fqdn)
+                    forbidden_tokens.add(d_fqdn)
+        except Exception as exc:
+            errors.append({"tenant_id": tid, "stage": "list_domains", "error": str(exc)})
+            continue
+
+        tenant_root_domains = sorted(tenant_root_domains_set)
+        tenant_assets: List[Dict[str, Any]] = []
+        try:
+            for a_snap in tenant_ref.collection("assets").stream():
+                a_info = a_snap.to_dict() or {}
+                tenant_assets.append(a_info)
+        except Exception:
+            pass
+
+        # Seleccionar exclusivamente hallazgos en PENDING_CONFIRMATION
+        findings_col = tenant_ref.collection("findings")
+        pending_docs: List[Tuple[str, Dict[str, Any]]] = []
+        try:
+            for f_snap in findings_col.stream():
+                f_data = f_snap.to_dict() or {}
+                if str(f_data.get("lifecycle_status") or "").strip().upper() == LIFECYCLE_PENDING:
+                    pending_docs.append((f_snap.id, f_data))
+        except Exception as exc:
+            errors.append({"tenant_id": tid, "stage": "list_findings", "error": str(exc)})
+            continue
+
+        confirmed_for_tenant: List[Dict[str, Any]] = []
+
+        for doc_id, f_data in pending_docs:
+            if not is_pending_ready_for_reverification(
+                finding=f_data,
+                now_utc=now_utc,
+                min_age_seconds=min_age_seconds,
+                force=force,
+            ):
+                skipped_too_recent += 1
+                continue
+
+            domain_id = str(f_data.get("domain_id") or "").strip()
+            dom_info = domains_by_id.get(domain_id)
+            if not dom_info:
+                # Fallback por root_domain si faltara domain_id
+                f_root = str(f_data.get("root_domain") or "").strip().lower().rstrip(".")
+                for candidate_id, candidate_dom in domains_by_id.items():
+                    if str(candidate_dom.get("fqdn") or "").strip().lower().rstrip(".") == f_root:
+                        domain_id = candidate_id
+                        dom_info = candidate_dom
+                        break
+
+            # Compuerta DNS TXT obligatoria (Invariante #3)
+            if (
+                not dom_info
+                or dom_info.get("verification_status") != "VERIFIED"
+                or dom_info.get("active_scan_enabled") is not True
+            ):
+                skipped_unverified_domain += 1
+                continue
+
+            domain_fqdn = str(dom_info.get("fqdn") or f_data.get("root_domain") or "").strip().lower().rstrip(".")
+            if f_data.get("subdomain"):
+                forbidden_tokens.add(str(f_data["subdomain"]))
+            if f_data.get("code"):
+                forbidden_tokens.add(str(f_data["code"]))
+
+            try:
+                is_still_present, fresh_evidence = await _recheck_single_pending_finding(
+                    tenant_id=tid,
+                    finding_doc=f_data,
+                    domain_fqdn=domain_fqdn,
+                    tenant_root_domains=tenant_root_domains,
+                    tenant_assets=tenant_assets,
+                    compliance_profile=tenant_compliance_profile,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                )
+            except Exception as exc:
+                errors.append(
+                    {
+                        "tenant_id": tid,
+                        "finding_id": doc_id,
+                        "stage": "reverify_check",
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            checked += 1
+            transition = apply_reverification_outcome(
+                pending_finding=f_data,
+                confirmed_in_recheck=is_still_present,
+                updated_evidence=fresh_evidence,
+                now_utc=now_utc,
+            )
+
+            updated_doc = _sanitize_finding_for_firestore(
+                transition["updated_finding"],
+                include_detected_ts=False,
+            )
+            updated_doc["finding_id"] = doc_id
+            findings_col.document(doc_id).set(updated_doc, merge=True)
+
+            persist_perimeter_diff_events(
+                db=db,
+                tenant_id=tid,
+                diff_events=[transition["audit_event"]],
+                actor=actor,
+                domain_id=domain_id or None,
+            )
+
+            if transition["outcome"] == LIFECYCLE_CONFIRMED:
+                confirmed += 1
+                confirmed_for_tenant.append(updated_doc)
+                confirmed_details.append(
+                    {
+                        "tenant_id": tid,
+                        "finding_id": doc_id,
+                        "finding_key": updated_doc.get("finding_key"),
+                        "code": updated_doc.get("code"),
+                        "severity": updated_doc.get("severity"),
+                    }
+                )
+            elif transition["outcome"] == LIFECYCLE_DISCARDED_TRANSIENT:
+                discarded += 1
+
+        # Notificación "Cero Exposición" únicamente para hallazgos promovidos a CONFIRMED
+        if notify and confirmed_for_tenant:
+            highest_sev = _pick_highest_severity(
+                [str(item.get("severity") or "HIGH") for item in confirmed_for_tenant]
+            )
+            try:
+                alert_res = await send_zero_exposure_alert(
+                    tenant_name=tenant_name,
+                    severity=highest_sev,
+                    changes_count=len(confirmed_for_tenant),
+                    recipients=recipients,
+                    forbidden_tokens=sorted(forbidden_tokens),
+                )
+                if alert_res.get("dispatched"):
+                    alerts_sent += 1
+            except Exception as exc:
+                errors.append(
+                    {
+                        "tenant_id": tid,
+                        "stage": "zero_exposure_alert",
+                        "error": str(exc),
+                    }
+                )
+
+    return {
+        "status": "ok",
+        "checked": checked,
+        "confirmed": confirmed,
+        "discarded": discarded,
+        "skipped_too_recent": skipped_too_recent,
+        "skipped_unverified_domain": skipped_unverified_domain,
+        "alerts_sent": alerts_sent,
+        "confirmed_findings": confirmed_details,
+        "errors": errors,
     }

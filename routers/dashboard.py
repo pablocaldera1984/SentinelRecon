@@ -74,9 +74,22 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
         "MEDIUM": 0,
         "LOW": 0,
     }
+    findings_by_lifecycle = {
+        "PENDING_CONFIRMATION": 0,
+        "CONFIRMED": 0,
+        "AUTO_RESOLVED": 0,
+    }
     for snap in tenant_ref.collection("findings").stream():
         data = snap.to_dict() or {}
         f_status = str(data.get("status") or "OPEN").upper()
+        f_lifecycle = str(data.get("lifecycle_status") or "").upper()
+        if f_lifecycle in findings_by_lifecycle:
+            findings_by_lifecycle[f_lifecycle] += 1
+        elif f_status == "OPEN":
+            findings_by_lifecycle["CONFIRMED"] += 1
+        elif f_status == "RESOLVED":
+            findings_by_lifecycle["AUTO_RESOLVED"] += 1
+
         if f_status != "OPEN":
             continue
         sev = str(data.get("severity") or "").upper()
@@ -100,6 +113,7 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
             "wildcards": assets_wildcards,
         },
         "open_findings_by_severity": open_findings_by_severity,
+        "findings_by_lifecycle": findings_by_lifecycle,
     }
 
 
@@ -122,6 +136,7 @@ def list_dashboard_assets(user: UserContext = Depends(get_current_user_context))
 def list_dashboard_findings(
     severity: Optional[str] = Query(default=None),
     status: Optional[str] = Query(default=None),
+    lifecycle_status: Optional[str] = Query(default=None),
     user: UserContext = Depends(get_current_user_context),
 ):
     db = get_firestore_client()
@@ -129,16 +144,20 @@ def list_dashboard_findings(
 
     sev_filter = severity.strip().upper() if severity else None
     status_filter = status.strip().upper() if status else None
+    lifecycle_filter = lifecycle_status.strip().upper() if lifecycle_status else None
 
     items: List[Dict[str, Any]] = []
     for snap in findings_col.stream():
         doc = _serialize_doc(snap.id, snap.to_dict() or {}, id_field="finding_id")
         doc_sev = str(doc.get("severity") or "").upper()
         doc_status = str(doc.get("status") or "OPEN").upper()
+        doc_lifecycle = str(doc.get("lifecycle_status") or ("CONFIRMED" if doc_status == "OPEN" else "AUTO_RESOLVED")).upper()
 
         if sev_filter and doc_sev != sev_filter:
             continue
         if status_filter and doc_status != status_filter:
+            continue
+        if lifecycle_filter and doc_lifecycle != lifecycle_filter:
             continue
         items.append(doc)
 

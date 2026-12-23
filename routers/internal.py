@@ -1,14 +1,19 @@
 # routers/internal.py
 """Endpoints internos de operación y Cloud Scheduler protegidos por X-Internal-API-Key."""
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from core.firebase_client import get_firestore_client
 from core.security import require_internal_api_key
+from services.diff_engine import LIFECYCLE_PENDING
 from services.notifier import send_zero_exposure_alert
-from services.orchestrator import run_active_readonly_scan, run_passive_scan
+from services.orchestrator import (
+    reverify_pending_findings,
+    run_active_readonly_scan,
+    run_passive_scan,
+)
 
 router = APIRouter(
     prefix="/api/v1/internal",
@@ -32,6 +37,7 @@ RELEVANT_DIFF_EVENTS = frozenset(
         "REMOVED_SUBDOMAIN",
         "SSL_CHANGED",
         "NEW_HIGH_RISK_FINDING",
+        "FINDING_CONFIRMED",
         "NEW_AUTH_SURFACE_EXPOSED",
         "AUTH_SHIELDING_DEGRADED",
     }
@@ -168,19 +174,27 @@ async def run_scheduled_scans():
                     active_scans_executed += 1
 
                     for ev in active_res.get("diff_events") or []:
-                        if ev.get("event_type") in RELEVANT_DIFF_EVENTS:
-                            tenant_diff_events.append(ev)
                         if ev.get("subdomain"):
                             forbidden_tokens.add(str(ev["subdomain"]))
+                        ev_lifecycle = str(ev.get("lifecycle_status") or "").strip().upper()
+                        if (
+                            ev.get("event_type") in RELEVANT_DIFF_EVENTS
+                            and ev.get("notifiable", True) is not False
+                            and ev_lifecycle != LIFECYCLE_PENDING
+                        ):
+                            tenant_diff_events.append(ev)
 
                     for finding in active_res.get("findings") or []:
                         sev = str(finding.get("severity") or "").upper()
+                        lifecycle = str(finding.get("lifecycle_status") or "").strip().upper()
                         if finding.get("subdomain"):
                             forbidden_tokens.add(str(finding["subdomain"]))
                         if finding.get("code"):
                             forbidden_tokens.add(str(finding["code"]))
-                        if sev in ("CRITICAL", "HIGH"):
-                            tenant_high_crit_findings.append(finding)
+                        # Histéresis 2-de-2: nunca notificar en PENDING_CONFIRMATION ni repetir ya confirmados
+                        if sev in ("CRITICAL", "HIGH") and lifecycle != LIFECYCLE_PENDING:
+                            if not lifecycle or finding.get("just_confirmed") is True:
+                                tenant_high_crit_findings.append(finding)
                 except Exception as exc:
                     errors.append(
                         {
@@ -231,3 +245,21 @@ async def run_scheduled_scans():
         "alerts_sent": alerts_sent,
         "errors": errors,
     }
+
+
+@router.post("/reverify-pending")
+async def reverify_pending_endpoint(
+    tenant_id: Optional[str] = Query(default=None),
+    min_age_seconds: Optional[int] = Query(default=None, ge=0),
+    force: bool = Query(default=False),
+):
+    """Re-verifica únicamente los hallazgos en PENDING_CONFIRMATION (Histéresis 2-de-2)."""
+    db = get_firestore_client()
+    return await reverify_pending_findings(
+        db=db,
+        tenant_id=tenant_id,
+        min_age_seconds=min_age_seconds,
+        force=force,
+        notify=True,
+        actor="cloud-scheduler-reverify",
+    )
