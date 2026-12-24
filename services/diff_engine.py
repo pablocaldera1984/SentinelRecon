@@ -196,6 +196,21 @@ def derive_proof_key(check_id: str, evidence: Optional[Dict[str, Any]] = None) -
 
         return "|".join(parts) if parts else code.lower()
 
+    # 3b. Shadow APIs y Endpoints de Depuración (Fase D)
+    if code == "ENV_FILE_EXPOSED":
+        return "path=/.env"
+    if code == "GIT_HEAD_EXPOSED":
+        return "path=/.git/head"
+    if code in ("ACTUATOR_SENSITIVE_EXPOSED", "ACTUATOR_HEALTH_EXPOSED"):
+        act_path = str(ev.get("path") or "/actuator").strip().lower()
+        return f"actuator={act_path}"
+    if code == "OPENAPI_SPEC_EXPOSED":
+        spec_path = str(ev.get("path") or "/openapi.json").strip().lower()
+        return f"openapi={spec_path}"
+    if code == "GRAPHQL_ENDPOINT_EXPOSED":
+        intro_suffix = ":introspection" if ev.get("introspection_enabled") else ""
+        return f"graphql=/graphql{intro_suffix}"
+
     # 4. Dangling DNS (Fase C: Cloud IP Takeover, NS, CNAME, MX) y Dangling IP / Redirect
     if code == "CLOUD_IP_TAKEOVER":
         provider = str(ev.get("cloud_provider") or "cloud").strip().lower()

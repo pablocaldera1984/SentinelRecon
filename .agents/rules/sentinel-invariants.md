@@ -12,7 +12,10 @@ Todo cambio en `modules/`, `services/`, `routers/`, `core/`, `scripts/` y `tests
 
 ## 2. Solo Lectura Estricta
 - **Prohibido** ejecutar fuerza bruta, *password spraying*, envío de credenciales, fuzzing masivo de rutas, payloads DAST (SQLi, XSS, RCE, LFI, SSRF), herramientas de fingerprinting activo invasivo (como `wafw00f` activo) o peticiones mutantes (`POST`, `PUT`, `PATCH`, `DELETE`) contra infraestructura de clientes.
-- Los escáneres HTTP activos deben usar estrictamente `GET` (con cuerpo vacío) y respetar límites duros por host:
+- Los escáneres HTTP activos deben usar estrictamente `GET` (con cuerpo vacío), con únicamente dos excepciones estrictamente de solo lectura y no mutantes:
+  - `HEAD` sobre `/actuator/heapdump` (0 bytes descargados).
+  - `POST` sobre `/graphql` con `Content-Type: application/json` y cuerpo de solo lectura `{"query":"query{__typename}"}` (jamás `mutation`; introspección `__schema` deshabilitada por defecto).
+- Límites duros por host:
   - **Rate limit:** `<= 5 RPS` por host.
   - **Timeout:** `<= 8s` por petición.
   - **Lectura máxima de cuerpo:** `256 KB` por respuesta (streaming acotado).

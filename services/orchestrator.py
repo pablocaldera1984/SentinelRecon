@@ -21,6 +21,10 @@ from modules.dangling_dns_scanner import (
 from modules.dangling_ip_checker import check_dangling_ip
 from modules.dns_scanner import scan_dns_email
 from modules.passive_subdomain_scanner import run_deep_passive_enumeration
+from modules.shadow_api_and_debug_scanner import (
+    scan_shadow_apis_and_debug,
+    scan_shadow_apis_and_debug_batch,
+)
 from modules.web_scanner import get_ssl_certificate_info
 from services.active_checks import (
     check_critical_ports_exposed,
@@ -360,9 +364,14 @@ async def run_active_readonly_scan(
     if not spf_record and isinstance(dns_posture, dict):
         spf_record = (dns_posture.get("spf") or {}).get("record")
 
-    auth_surface_by_sub = await scan_auth_surface_batch(
-        non_wildcard_assets=non_wildcard_assets,
-        spf_record=spf_record,
+    auth_surface_by_sub, phase_d_shadow_res = await asyncio.gather(
+        scan_auth_surface_batch(
+            non_wildcard_assets=non_wildcard_assets,
+            spf_record=spf_record,
+        ),
+        scan_shadow_apis_and_debug_batch(
+            non_wildcard_assets=non_wildcard_assets,
+        ),
     )
 
     # Guardar resumen SSL y Auth Surface por activo no-wildcard en tenants/{tenant_id}/assets
@@ -417,6 +426,9 @@ async def run_active_readonly_scan(
         all_raw_findings.append(raw_finding)
 
     for raw_finding in (phase_c_dangling_res or {}).get("raw_findings") or []:
+        all_raw_findings.append(raw_finding)
+
+    for raw_finding in (phase_d_shadow_res or {}).get("raw_findings") or []:
         all_raw_findings.append(raw_finding)
 
     enriched_findings_batch: List[Dict[str, Any]] = []
@@ -595,6 +607,7 @@ async def run_active_readonly_scan(
             "http_headers_by_subdomain": (active_checks_res or {}).get("http_headers_by_subdomain") or {},
             "auth_surface_by_subdomain": auth_surface_by_sub,
             "dangling_dns_by_subdomain": (phase_c_dangling_res or {}).get("by_subdomain") or {},
+            "shadow_apis_by_subdomain": (phase_d_shadow_res or {}).get("by_subdomain") or {},
         },
     }
 
@@ -803,6 +816,29 @@ async def _recheck_single_pending_finding(
                 tenant_ai_enabled=tenant_ai_enabled,
             )
         )
+    elif code in (
+        "ENV_FILE_EXPOSED",
+        "GIT_HEAD_EXPOSED",
+        "ACTUATOR_SENSITIVE_EXPOSED",
+        "OPENAPI_SPEC_EXPOSED",
+        "GRAPHQL_ENDPOINT_EXPOSED",
+        "ACTUATOR_HEALTH_EXPOSED",
+    ):
+        allow_intro = bool(ev.get("introspection_checked") or ev.get("introspection_enabled"))
+        debug_res = await asyncio.to_thread(
+            scan_shadow_apis_and_debug,
+            target_sub,
+            False,
+            allow_intro,
+        )
+        for rf in debug_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
 
     for candidate in rechecked_enriched:
         cand_key, _, _ = build_finding_key_from_dict(tenant_id, candidate)

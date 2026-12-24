@@ -10,6 +10,7 @@ VALID_CATEGORIES = (
     "SHADOW_SUBDOMAIN",
     "PORT_EXPOSURE",
     "AUTH_SURFACE",
+    "SHADOW_API",
 )
 
 VALID_COMPLIANCE_PROFILES = ("GLOBAL", "US_NIST_SOC2", "CL_ANCI")
@@ -73,6 +74,8 @@ def _infer_category(code: str, raw_category: Any) -> str:
         return cat
 
     c = code.upper()
+    if any(k in c for k in ("ENV_FILE", "GIT_HEAD", "ACTUATOR", "OPENAPI", "GRAPHQL", "SWAGGER")):
+        return "SHADOW_API"
     if any(k in c for k in ("AUTH", "BASIC_AUTH", "ORIGIN_IP_BYPASS", "LOGIN", "PANEL")):
         return "AUTH_SURFACE"
     if any(k in c for k in ("DANGLING", "TAKEOVER", "REDIRECT")):
@@ -125,6 +128,10 @@ def _resolve_compliance_reference(
             "SHADOW_SUBDOMAIN": (
                 "Ley N° 21.663 (Art. 8 Inventario de Activos y 9 Básicos ANCI #1 Actualizar Periódicamente)."
             ),
+            "SHADOW_API": (
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) "
+                "y Ley N° 21.719 (Prevención de exposición de configuración y APIs)."
+            ),
         }
         return cl_map[cat]
 
@@ -152,6 +159,10 @@ def _resolve_compliance_reference(
             ),
             "SHADOW_SUBDOMAIN": (
                 "NIST CSF 2.0 (ID.AM-01/02 Asset Inventory), SOC 2 (CC7.1 Continuous Monitoring), OWASP ASM."
+            ),
+            "SHADOW_API": (
+                "OWASP API Security Top 10 (API8/API9), OWASP ASVS (V14 Configuration), "
+                "NIST CSF 2.0 (ID.AM / PR.PS-01) & SOC 2 (CC6.6 / CC6.7)."
             ),
         }
         return us_map[cat]
@@ -189,6 +200,10 @@ def _resolve_compliance_reference(
         ),
         "SHADOW_SUBDOMAIN": (
             "OWASP Attack Surface Management, NIST CSF 2.0 (ID.AM Asset Management) & SOC 2 (CC7.1)."
+        ),
+        "SHADOW_API": (
+            "OWASP API Security Top 10 (API8 Security Misconfiguration / API9 Improper Inventory), "
+            "OWASP ASVS (V14), NIST CSF 2.0 (PR.PS / ID.AM) & SOC 2 (CC6.6)."
         ),
     }
     return global_map[cat]
@@ -321,6 +336,134 @@ def _build_rule_payload(
                 "Revisar periódicamente que el panel solo sea accesible para los perfiles autorizados.",
             ],
             "compliance_reference": _resolve_compliance_reference("AUTH_SURFACE", c, compliance_profile),
+        }
+
+    # =====================================================================
+    # Fase D: Shadow APIs y Endpoints de Depuración (SimHash Anti-Soft-404)
+    # =====================================================================
+
+    if c == "ENV_FILE_EXPOSED":
+        keys_count = evidence.get("detected_keys_count") or "múltiples"
+        return {
+            "title": "Archivo de Configuración /.env Expuesto Públicamente",
+            "severity": "CRITICAL",
+            "category": "SHADOW_API",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' sirve públicamente '/.env' con {keys_count} claves de entorno "
+                    "detectadas (valores redactados en memoria como KEY=[REDACTED])."
+                )
+            ),
+            "remediation_steps": [
+                f"Bloquear de inmediato el acceso HTTP/HTTPS a archivos ocultos ('/.env', '/.*') en el servidor web o CDN de '{target}'.",
+                "Rotar preventivamente todas las claves, credenciales y tokens referenciados en el archivo expuesto.",
+                "Gestionar la configuración sensible mediante un gestor de secretos (ej. Secret Manager / KMS) fuera del document root.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SHADOW_API", c, compliance_profile),
+        }
+
+    if c == "GIT_HEAD_EXPOSED":
+        return {
+            "title": "Metadatos de Repositorio /.git/HEAD Expuestos Públicamente",
+            "severity": "CRITICAL",
+            "category": "SHADOW_API",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' expone públicamente '/.git/HEAD' con referencia activa "
+                    "('ref: refs/heads/...'), evidenciando exposición del directorio de control de versiones."
+                )
+            ),
+            "remediation_steps": [
+                f"Denegar inmediatamente el acceso a '/.git' y subrutas en la configuración del servidor web / reverse proxy de '{target}'.",
+                "Eliminar el directorio '.git' de los artefactos desplegados en producción.",
+                "Auditar el historial del repositorio para verificar si se incluyeron configuraciones sensibles y rotarlas si aplica.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SHADOW_API", c, compliance_profile),
+        }
+
+    if c == "ACTUATOR_SENSITIVE_EXPOSED":
+        act_path = evidence.get("path") or "/actuator"
+        return {
+            "title": f"Endpoint Sensible de Spring Boot Actuator Expuesto ({act_path})",
+            "severity": "CRITICAL",
+            "category": "SHADOW_API",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El endpoint administrativo de Spring Boot Actuator '{act_path}' responde sin autenticación "
+                    f"en '{target}', exponiendo configuración interna o diagnósticos de ejecución."
+                )
+            ),
+            "remediation_steps": [
+                f"Deshabilitar la exposición web de '{act_path}' ('management.endpoints.web.exposure.exclude=*') o restringir '/actuator/**' exclusivamente a red privada.",
+                "Exigir autenticación robusta y control de acceso por IP para cualquier endpoint de diagnóstico interno.",
+                "Validar mediante re-escaneo que el endpoint responda 403/404 desde internet.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SHADOW_API", c, compliance_profile),
+        }
+
+    if c == "OPENAPI_SPEC_EXPOSED":
+        spec_path = evidence.get("path") or "/openapi.json"
+        return {
+            "title": f"Documentación OpenAPI / Swagger Expuesta Públicamente ({spec_path})",
+            "severity": "MEDIUM",
+            "category": "SHADOW_API",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' expone públicamente la especificación OpenAPI/Swagger en '{spec_path}', "
+                    "revelando inventario de rutas y contratos de API."
+                )
+            ),
+            "remediation_steps": [
+                f"Restringir el acceso a '{spec_path}' únicamente a redes internas o usuarios autenticados si la API no es pública.",
+                "Deshabilitar la publicación automática de Swagger/OpenAPI en entornos productivos cuando no sea requerida.",
+                "Mantener un inventario formal de APIs (OWASP API9) y validar autorización en cada ruta expuesta.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SHADOW_API", c, compliance_profile),
+        }
+
+    if c == "GRAPHQL_ENDPOINT_EXPOSED":
+        intro_on = bool(evidence.get("introspection_enabled"))
+        default_sev = "HIGH" if intro_on else "MEDIUM"
+        return {
+            "title": (
+                "Endpoint GraphQL con Introspección Habilitada"
+                if intro_on
+                else "Endpoint GraphQL Expuesto Públicamente (/graphql)"
+            ),
+            "severity": _normalize_severity(raw_finding.get("severity"), default=default_sev),
+            "category": "SHADOW_API",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' expone un endpoint GraphQL en '/graphql'"
+                    + (" con introspección de esquema habilitada." if intro_on else ".")
+                )
+            ),
+            "remediation_steps": [
+                f"Deshabilitar la introspección GraphQL en producción para '{target}' y aplicar límites de profundidad/complejidad de consultas.",
+                "Verificar autenticación obligatoria, autorización por campo/objeto y rate limiting sobre '/graphql'.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SHADOW_API", c, compliance_profile),
+        }
+
+    if c == "ACTUATOR_HEALTH_EXPOSED":
+        return {
+            "title": "Endpoint Spring Boot Actuator Health Inventariado (/actuator/health)",
+            "severity": "INFO",
+            "category": "SHADOW_API",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or f"Se inventarió el endpoint de salud '/actuator/health' accesible públicamente en '{target}'."
+            ),
+            "remediation_steps": [
+                f"Confirmar que '/actuator/health' en '{target}' esté configurado con 'show-details=never' para no exponer componentes internos.",
+                "Restringir el resto de rutas '/actuator/**' exclusivamente a monitoreo interno.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SHADOW_API", c, compliance_profile),
         }
 
     # =====================================================================
