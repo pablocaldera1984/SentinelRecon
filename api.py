@@ -34,6 +34,7 @@ from core.security import (
     validate_security_settings,
 )
 from services.deterministic_engine import DEFAULT_COMPLIANCE_PROFILE, normalize_compliance_profile
+from routers.admin import router as admin_router
 from routers.dashboard import router as dashboard_router
 from routers.domains import router as domains_router
 from routers.internal import router as internal_router
@@ -83,6 +84,7 @@ async def add_security_headers(request: Request, call_next):
     return response
 
 
+app.include_router(admin_router)
 app.include_router(dashboard_router)
 app.include_router(domains_router)
 app.include_router(internal_router)

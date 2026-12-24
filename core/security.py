@@ -19,6 +19,7 @@ class UserContext(BaseModel):
     tenant_id: str
     tenant_role: str
     role: str = "viewer"
+    platform_admin: bool = False
 
 
 def _is_production() -> bool:
@@ -41,10 +42,10 @@ def validate_security_settings() -> None:
 validate_security_settings()
 
 
-def get_current_user_context(
-    credentials: HTTPAuthorizationCredentials = Depends(_bearer_scheme),
-) -> UserContext:
-    """Dependencia FastAPI que exige Firebase ID Token válido (no revocado), 2FA (TOTP) y tenant_id."""
+def _verify_bearer_with_mfa(
+    credentials: HTTPAuthorizationCredentials,
+) -> Dict[str, Any]:
+    """Verifica Firebase ID Token no revocado y exigencia estricta de 2FA TOTP."""
     validate_security_settings()
 
     if not credentials or credentials.scheme.lower() != "bearer" or not credentials.credentials.strip():
@@ -85,6 +86,15 @@ def get_current_user_context(
             detail="MFA_REQUIRED",
         )
 
+    return decoded
+
+
+def get_current_user_context(
+    credentials: HTTPAuthorizationCredentials = Depends(_bearer_scheme),
+) -> UserContext:
+    """Dependencia FastAPI que exige Firebase ID Token válido (no revocado), 2FA (TOTP) y tenant_id."""
+    decoded = _verify_bearer_with_mfa(credentials)
+
     # Exigencia estricta de Tenant asignado en Custom Claims
     tenant_id = decoded.get("tenant_id")
     if not isinstance(tenant_id, str) or not tenant_id.strip():
@@ -108,12 +118,61 @@ def get_current_user_context(
     else:
         resolved_role = str(decoded.get("role") or "viewer").strip()
 
+    is_platform_admin = decoded.get("platform_admin") is True
+
     return UserContext(
         uid=uid,
         email=email,
         tenant_id=tenant_id.strip(),
         tenant_role=resolved_role,
         role=resolved_role,
+        platform_admin=is_platform_admin,
+    )
+
+
+def require_platform_admin(
+    credentials: HTTPAuthorizationCredentials = Depends(_bearer_scheme),
+) -> UserContext:
+    """Exige estrictamente Superadmin de plataforma (custom claim booleano platform_admin: true + 2FA).
+
+    Un usuario cliente con role='ADMIN' o tenant_role='admin' sin platform_admin: true es rechazado con 403.
+    """
+    decoded = _verify_bearer_with_mfa(credentials)
+
+    if decoded.get("platform_admin") is not True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="PLATFORM_ADMIN_REQUIRED",
+        )
+
+    uid = str(decoded.get("uid") or decoded.get("sub") or "").strip()
+    if not uid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="INVALID_OR_EXPIRED_TOKEN",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    email = str(decoded.get("email") or "").strip()
+    raw_tenant_id = decoded.get("tenant_id")
+    resolved_tenant_id = (
+        raw_tenant_id.strip()
+        if isinstance(raw_tenant_id, str) and raw_tenant_id.strip()
+        else "global365_platform"
+    )
+    raw_tenant_role = decoded.get("tenant_role")
+    if isinstance(raw_tenant_role, str) and raw_tenant_role.strip():
+        resolved_role = raw_tenant_role.strip()
+    else:
+        resolved_role = str(decoded.get("role") or "platform_admin").strip()
+
+    return UserContext(
+        uid=uid,
+        email=email,
+        tenant_id=resolved_tenant_id,
+        tenant_role=resolved_role,
+        role=resolved_role,
+        platform_admin=True,
     )
 
 

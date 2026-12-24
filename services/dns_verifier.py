@@ -63,37 +63,61 @@ def _normalize_txt_rdata(rdata: Any) -> str:
     return raw_text.strip('"').strip("'").strip()
 
 
-def verify_domain_txt(fqdn: str, expected_token: str) -> bool:
-    """Consulta registros TXT en vivo para fqdn y _sentinel-verify.<fqdn> buscando coincidencia exacta."""
+def check_domain_txt_status(fqdn: str, expected_token: str) -> str:
+    """Consulta registros TXT en vivo diferenciando VERIFIED, REVOKED y UNREACHABLE.
+
+    - 'VERIFIED': registro TXT encontrado con coincidencia exacta en fqdn o _sentinel-verify.<fqdn>.
+    - 'REVOKED': el resolver DNS respondió autoritativamente sin coincidencia (NoAnswer/NXDOMAIN/TXT distinto).
+    - 'UNREACHABLE': entorno sin configuración DNS local o timeout/fallo transitorio de red.
+    """
     clean_token = (expected_token or "").strip()
     if not clean_token:
-        return False
+        return "REVOKED"
 
     try:
         clean_fqdn = normalize_and_validate_fqdn(fqdn)
     except ValueError:
-        return False
+        return "REVOKED"
 
-    resolver = dns.resolver.Resolver()
-    resolver.timeout = DNS_TXT_TIMEOUT
-    resolver.lifetime = DNS_TXT_TIMEOUT
+    try:
+        resolver = dns.resolver.Resolver()
+        resolver.timeout = DNS_TXT_TIMEOUT
+        resolver.lifetime = DNS_TXT_TIMEOUT
+    except Exception:
+        return "UNREACHABLE"
 
     candidates = [clean_fqdn, f"_sentinel-verify.{clean_fqdn}"]
+    authoritative_miss = False
+    unreachable_seen = False
+
     for target in candidates:
         try:
             answers = resolver.resolve(target, "TXT")
             for rdata in answers:
                 if _normalize_txt_rdata(rdata) == clean_token:
-                    return True
+                    return "VERIFIED"
+            authoritative_miss = True
+        except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+            authoritative_miss = True
+            continue
         except (
-            dns.resolver.NXDOMAIN,
-            dns.resolver.NoAnswer,
             dns.resolver.NoNameservers,
             dns.exception.Timeout,
             dns.exception.DNSException,
         ):
+            unreachable_seen = True
             continue
         except Exception:
+            unreachable_seen = True
             continue
 
-    return False
+    if authoritative_miss and not unreachable_seen:
+        return "REVOKED"
+    if unreachable_seen:
+        return "UNREACHABLE"
+    return "REVOKED"
+
+
+def verify_domain_txt(fqdn: str, expected_token: str) -> bool:
+    """Consulta registros TXT en vivo para fqdn y _sentinel-verify.<fqdn> buscando coincidencia exacta."""
+    return check_domain_txt_status(fqdn, expected_token) == "VERIFIED"

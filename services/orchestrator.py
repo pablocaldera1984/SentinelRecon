@@ -60,7 +60,23 @@ from services.diff_engine import (
     persist_perimeter_diff_events,
     reconcile_findings_lifecycle,
 )
+from services.domain_verification import evaluate_active_scan_gate
 from services.notifier import send_zero_exposure_alert
+
+PASSIVE_FINDING_CODES = frozenset(
+    {
+        "SPF_MISSING",
+        "SPF_PERMISSIVE",
+        "DMARC_MISSING",
+        "DMARC_POLICY_NONE",
+        "CAA_MISSING",
+        "DNSSEC_DISABLED",
+        "DNSSEC_MISSING",
+        "DOMAIN_EXPIRING_HIGH",
+        "DOMAIN_EXPIRING_MEDIUM",
+    }
+)
+CT_LOG_SOURCES = frozenset({"crt.sh", "certspotter"})
 
 _SEVERITY_RANK = {
     "CRITICAL": 4,
@@ -150,13 +166,43 @@ def _sanitize_finding_for_firestore(doc: Dict[str, Any], include_detected_ts: bo
     return out
 
 
+def _extract_ct_logs_summary(
+    passive_result: Dict[str, Any],
+    assets: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Resume los registros públicos de Certificate Transparency (crt.sh / certspotter) del escaneo pasivo."""
+    source_counts = passive_result.get("source_counts") or {}
+    wildcard_certs = list(passive_result.get("wildcard_certificates_seen") or [])
+    ct_assets_count = sum(
+        1
+        for asset in assets
+        if any(str(src).lower() in CT_LOG_SOURCES for src in (asset.get("sources") or []))
+    )
+    return {
+        "sources_queried": sorted(CT_LOG_SOURCES),
+        "crt_sh_count": int(source_counts.get("crt.sh") or 0),
+        "certspotter_count": int(source_counts.get("certspotter") or 0),
+        "ct_discovered_assets": ct_assets_count,
+        "wildcard_certificates_seen": wildcard_certs[:50],
+        "wildcard_certificates_count": len(wildcard_certs),
+    }
+
+
 async def run_passive_scan(
     db: Any,
     tenant_id: str,
     domain_id: str,
     actor: str = "system",
+    now_utc: Optional[datetime] = None,
 ) -> Dict[str, Any]:
-    """Ejecuta enumeración 100% pasiva, persiste activos y registra diff de perímetro."""
+    """Ejecuta escaneo 100% pasivo / registros públicos (sin tráfico al cliente) incluso en dominios PENDING.
+
+    Incluye:
+    - Enumeración pasiva de subdominios + Wildcard DNS + Certificate Transparency (CT Logs).
+    - Postura DNS pública del dominio raíz (SPF, DMARC, CAA, DNSSEC).
+    - Vencimiento de dominio vía RDAP público.
+    Todos los hallazgos pasan por deterministic_engine (compliance_profile + CTEM) y diff_engine (finding_key).
+    """
     tenant_ref = db.collection("tenants").document(tenant_id)
     domain_ref = tenant_ref.collection("domains").document(domain_id)
     domain_snap = domain_ref.get()
@@ -168,8 +214,17 @@ async def run_passive_scan(
     if not fqdn:
         raise ValueError("DOMAIN_MISSING_FQDN")
 
+    tenant_ai_enabled = is_ai_allowed(db, tenant_id)
+    tenant_compliance_profile = get_tenant_compliance_profile(db, tenant_id)
+
     previous_assets = _load_domain_assets(tenant_ref, domain_id, fqdn)
-    passive_result = await run_deep_passive_enumeration(fqdn)
+    existing_findings = _load_domain_findings(tenant_ref, domain_id, fqdn)
+
+    passive_result, email_dns_res, rdap_res = await asyncio.gather(
+        run_deep_passive_enumeration(fqdn),
+        asyncio.to_thread(check_email_dns_posture, fqdn),
+        asyncio.to_thread(check_domain_rdap_expiration, fqdn),
+    )
 
     wc_map = passive_result.get("wildcard_dns_detected") or {}
     root_wc_ips = set(wc_map.get(fqdn) or [])
@@ -196,6 +251,11 @@ async def run_passive_scan(
         if is_wc:
             wildcard_count += 1
 
+        raw_sources = rec.get("sources") or []
+        ct_sources = sorted(
+            {str(src).lower() for src in raw_sources if str(src).lower() in CT_LOG_SOURCES}
+        )
+
         asset_id = _make_asset_id(sub)
         asset_doc = {
             "asset_id": asset_id,
@@ -205,7 +265,8 @@ async def run_passive_scan(
             "dns_active": bool(rec.get("dns_active", False)),
             "ips": rec.get("ips") or [],
             "cname": rec.get("cname"),
-            "sources": rec.get("sources") or [],
+            "sources": raw_sources,
+            "ct_sources": ct_sources,
             "is_dev_branch": bool(rec.get("is_dev_branch", False)),
             "is_wildcard": is_wc,
             "last_seen_at": firestore.SERVER_TIMESTAMP,
@@ -218,23 +279,127 @@ async def run_passive_scan(
                 "subdomain": sub,
                 "dns_active": asset_doc["dns_active"],
                 "is_wildcard": is_wc,
+                "ct_sources": ct_sources,
             }
         )
 
-    diff_events = compute_perimeter_diff(
+    ct_logs_summary = _extract_ct_logs_summary(passive_result, current_assets_for_diff)
+
+    # Enriquecer hallazgos pasivos públicos (DNS SPF/DMARC/CAA/DNSSEC + RDAP) con motor determinista y CTEM
+    raw_passive_findings: List[Dict[str, Any]] = []
+    for raw_f in (email_dns_res or {}).get("findings") or []:
+        raw_passive_findings.append(raw_f)
+    for raw_f in (rdap_res or {}).get("findings") or []:
+        raw_passive_findings.append(raw_f)
+
+    enriched_passive_findings: List[Dict[str, Any]] = []
+    for raw_f in raw_passive_findings:
+        enriched = build_deterministic_finding(
+            raw_f,
+            tenant_ai_enabled=tenant_ai_enabled,
+            compliance_profile=tenant_compliance_profile,
+        )
+        enriched["domain_id"] = domain_id
+        enriched["root_domain"] = fqdn
+        enriched["scan_mode"] = "PASSIVE"
+        enriched_passive_findings.append(enriched)
+
+    # Acotar la reconciliación de ciclo de vida estrictamente a códigos pasivos para no alterar hallazgos activos previos
+    existing_passive_findings = [
+        f
+        for f in existing_findings
+        if str(f.get("code") or "").strip().upper() in PASSIVE_FINDING_CODES
+    ]
+
+    recorded_passive_findings: List[Dict[str, Any]] = []
+    lifecycle_events: List[Dict[str, Any]] = []
+
+    if enriched_passive_findings or existing_passive_findings:
+        lifecycle_res = reconcile_findings_lifecycle(
+            tenant_id=tenant_id,
+            domain_id=domain_id,
+            existing_findings=existing_passive_findings,
+            current_findings=enriched_passive_findings,
+            now_utc=now_utc,
+        )
+        lifecycle_events = lifecycle_res["lifecycle_events"]
+
+        findings_col = tenant_ref.collection("findings")
+        for doc in lifecycle_res["upserts"]:
+            doc_id = str(doc.get("doc_id") or doc.get("finding_key") or doc.get("finding_id"))
+            persisted = _sanitize_finding_for_firestore(doc, include_detected_ts=True)
+            persisted["finding_id"] = doc_id
+            persisted["domain_id"] = domain_id
+            persisted["root_domain"] = fqdn
+            persisted["scan_mode"] = "PASSIVE"
+            findings_col.document(doc_id).set(persisted, merge=True)
+
+        for item in lifecycle_res["active_findings"]:
+            recorded_passive_findings.append(
+                {
+                    "finding_id": item["finding_id"],
+                    "finding_key": item["finding_key"],
+                    "canonical_asset": item["canonical_asset"],
+                    "proof_key": item["proof_key"],
+                    "subdomain": item["subdomain"],
+                    "code": item["code"],
+                    "title": item["title"],
+                    "severity": item["severity"],
+                    "category": item["category"],
+                    "ctem_priority": item.get("ctem_priority"),
+                    "ssvc_decision": item.get("ssvc_decision"),
+                    "priority_layer": item.get("priority_layer"),
+                    "ssvc_vector": item.get("ssvc_vector"),
+                    "priority_reason": item.get("priority_reason"),
+                    "threat_intel_context": item.get("threat_intel_context"),
+                    "deterministic_summary": item["deterministic_summary"],
+                    "remediation_steps": item["remediation_steps"],
+                    "compliance_reference": item["compliance_reference"],
+                    "compliance_profile": item["compliance_profile"],
+                    "evidence": item.get("evidence") or {},
+                    "ai_generated": item["ai_generated"],
+                    "status": item["status"],
+                    "lifecycle_status": item["lifecycle_status"],
+                    "first_seen_at": item.get("first_seen_at"),
+                    "pending_since": item.get("pending_since"),
+                    "confirmed_at": item.get("confirmed_at"),
+                    "consecutive_clean_scans": item.get("consecutive_clean_scans", 0),
+                    "just_confirmed": bool(item.get("just_confirmed", False)),
+                    "notifiable": bool(item.get("notifiable", False)),
+                    "scan_mode": "PASSIVE",
+                }
+            )
+
+    perimeter_diff_events = compute_perimeter_diff(
         previous_assets=previous_assets,
         current_assets=current_assets_for_diff,
-        new_findings=[],
+        new_findings=recorded_passive_findings,
     )
+    all_diff_events = perimeter_diff_events + lifecycle_events
     persist_perimeter_diff_events(
         db=db,
         tenant_id=tenant_id,
-        diff_events=diff_events,
+        diff_events=all_diff_events,
         actor=actor,
         domain_id=domain_id,
     )
 
-    domain_ref.set({"last_passive_scan_at": firestore.SERVER_TIMESTAMP}, merge=True)
+    dns_posture_summary = {
+        "spf_present": bool(((email_dns_res or {}).get("spf") or {}).get("present")),
+        "dmarc_present": bool(((email_dns_res or {}).get("dmarc") or {}).get("present")),
+        "dmarc_policy": ((email_dns_res or {}).get("dmarc") or {}).get("policy"),
+        "caa_present": bool(((email_dns_res or {}).get("caa") or {}).get("present")),
+        "dnssec_enabled": bool(((email_dns_res or {}).get("dnssec") or {}).get("enabled")),
+    }
+    domain_updates: Dict[str, Any] = {
+        "last_passive_scan_at": firestore.SERVER_TIMESTAMP,
+        "ct_logs_summary": ct_logs_summary,
+        "dns_posture_summary": dns_posture_summary,
+    }
+    if isinstance(rdap_res, dict) and rdap_res.get("available"):
+        domain_updates["rdap_expiration_date"] = rdap_res.get("expiration_date")
+        domain_updates["rdap_days_remaining"] = rdap_res.get("days_remaining")
+    domain_ref.set(domain_updates, merge=True)
 
     log_audit_event(
         db=db,
@@ -245,10 +410,14 @@ async def run_passive_scan(
         details={
             "domain_id": domain_id,
             "fqdn": fqdn,
+            "ai_enabled": tenant_ai_enabled,
+            "compliance_profile": tenant_compliance_profile,
             "assets_discovered": len(saved_assets),
             "wildcard_assets": wildcard_count,
-            "diff_events_count": len(diff_events),
+            "findings_count": len(recorded_passive_findings),
+            "diff_events_count": len(all_diff_events),
             "wildcard_dns_detected": wc_map,
+            "ct_logs_summary": ct_logs_summary,
         },
     )
 
@@ -256,12 +425,19 @@ async def run_passive_scan(
         "mode": "PASSIVE",
         "domain_id": domain_id,
         "fqdn": fqdn,
+        "ai_enabled": tenant_ai_enabled,
+        "compliance_profile": tenant_compliance_profile,
         "totals": passive_result.get("totals") or {},
         "wildcard_dns_detected": wc_map,
+        "ct_logs_summary": ct_logs_summary,
+        "email_dns": email_dns_res or {},
+        "rdap": rdap_res or {},
         "assets_saved": len(saved_assets),
         "wildcard_assets_count": wildcard_count,
-        "diff_events_count": len(diff_events),
-        "diff_events": diff_events,
+        "findings_count": len(recorded_passive_findings),
+        "findings": recorded_passive_findings,
+        "diff_events_count": len(all_diff_events),
+        "diff_events": all_diff_events,
         "assets": saved_assets,
     }
 
@@ -282,12 +458,10 @@ async def run_active_readonly_scan(
 
     domain_data = domain_snap.to_dict() or {}
 
-    # Bloqueo estricto de propiedad verificada (Invariante #3)
-    if (
-        domain_data.get("verification_status") != "VERIFIED"
-        or domain_data.get("active_scan_enabled") is not True
-    ):
-        raise PermissionError("DOMAIN_NOT_VERIFIED_FOR_ACTIVE_SCAN")
+    # Compuerta unificada de autorización (DNS TXT continuo o CONTRACT_SIGNED Superadmin — Invariante #3)
+    is_authorized, gate_reason = evaluate_active_scan_gate(domain_data, recheck_dns_txt=True)
+    if not is_authorized:
+        raise PermissionError(gate_reason)
 
     fqdn = (domain_data.get("fqdn") or "").strip().lower().rstrip(".")
     if not fqdn:
@@ -1047,14 +1221,18 @@ async def reverify_pending_findings(
                         dom_info = candidate_dom
                         break
 
-            # Compuerta DNS TXT obligatoria (Invariante #3)
-            if (
-                not dom_info
-                or dom_info.get("verification_status") != "VERIFIED"
-                or dom_info.get("active_scan_enabled") is not True
-            ):
+            # Compuerta de autorización (Invariante #3):
+            # - Hallazgos 100% pasivos (DNS público / RDAP) pueden re-verificarse incluso en PENDING.
+            # - Hallazgos activos exigen dominio autorizado vía DNS_TXT o CONTRACT_SIGNED.
+            finding_code_upper = str(f_data.get("code") or "").strip().upper()
+            if not dom_info:
                 skipped_unverified_domain += 1
                 continue
+            if finding_code_upper not in PASSIVE_FINDING_CODES:
+                is_gate_ok, _gate_reason = evaluate_active_scan_gate(dom_info, recheck_dns_txt=True)
+                if not is_gate_ok:
+                    skipped_unverified_domain += 1
+                    continue
 
             domain_fqdn = str(dom_info.get("fqdn") or f_data.get("root_domain") or "").strip().lower().rstrip(".")
             if f_data.get("subdomain"):

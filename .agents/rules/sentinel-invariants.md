@@ -21,8 +21,11 @@ Todo cambio en `modules/`, `services/`, `routers/`, `core/`, `scripts/` y `tests
   - **Lectura máxima de cuerpo:** `256 KB` por respuesta (streaming acotado).
   - **Circuit breaker:** corte inmediato sobre el host ante respuestas HTTP `429` o `503`.
 
-## 3. Compuerta DNS TXT Continua y Exclusión Wildcard
-- Todo chequeo activo de solo lectura corre **únicamente** sobre dominios del tenant con `verification_status == "VERIFIED"` y `active_scan_enabled == True`.
+## 3. Compuerta de Autorización (DNS TXT / Contrato Superadmin) y Exclusión Wildcard
+- Todo chequeo activo de solo lectura corre **únicamente** sobre dominios del tenant con `verification_status == "VERIFIED"` (y `status == "VERIFIED"`) y `active_scan_enabled == True`, autorizados mediante uno de dos métodos válidos:
+  - `verification_method == "DNS_TXT"` (o dominios legacy verificados): sujeto a re-validación continua del registro DNS TXT de propiedad.
+  - `verification_method == "CONTRACT_SIGNED"`: otorgado **exclusivamente** por Superadmin de plataforma (`platform_admin: true` + 2FA TOTP o CLI operativo con Firebase Admin SDK), con `contract_ref` obligatorio no vacío y evento inmutable `DOMAIN_VERIFIED_BY_CONTRACT` en `audit_logs`, sin exigir registro DNS TXT.
+- Los chequeos **100% pasivos / registros públicos** (enumeración pasiva, detección Wildcard DNS, SPF/DMARC/CAA/DNSSEC, RDAP y CT Logs) pueden ejecutarse de inmediato en dominios `PENDING` sin enviar tráfico a la infraestructura del cliente.
 - Todo activo marcado con `is_wildcard == True` debe omitirse de forma inmediata (**0 peticiones HTTP** a ramas Wildcard DNS).
 
 ## 4. Cero Retención de Secretos ni PII

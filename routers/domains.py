@@ -15,6 +15,10 @@ from services.dns_verifier import (
     normalize_and_validate_fqdn,
     verify_domain_txt,
 )
+from services.domain_verification import (
+    VERIFICATION_METHOD_DNS_TXT,
+    resolve_verification_method,
+)
 
 router = APIRouter(prefix="/api/v1/domains", tags=["Domains"])
 
@@ -37,15 +41,23 @@ def _serialize_timestamp(value: Any) -> Any:
 
 
 def _serialize_domain_doc(doc_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    v_status = str(data.get("verification_status") or data.get("status") or "PENDING").strip().upper()
     return {
         "domain_id": doc_id,
         "fqdn": data.get("fqdn", ""),
         "verification_token": data.get("verification_token", ""),
-        "verification_status": data.get("verification_status", "PENDING"),
+        "status": v_status,
+        "verification_status": v_status,
+        "verification_method": resolve_verification_method(data),
+        "contract_ref": data.get("contract_ref"),
+        "verified_by": data.get("verified_by"),
         "active_scan_enabled": bool(data.get("active_scan_enabled", False)),
         "created_by": data.get("created_by"),
         "created_at": _serialize_timestamp(data.get("created_at")),
         "verified_at": _serialize_timestamp(data.get("verified_at")),
+        "rdap_expiration_date": data.get("rdap_expiration_date"),
+        "rdap_days_remaining": data.get("rdap_days_remaining"),
+        "ct_logs_summary": data.get("ct_logs_summary"),
     }
 
 
@@ -79,7 +91,9 @@ def create_domain(
         "domain_id": domain_id,
         "fqdn": fqdn,
         "verification_token": token,
+        "status": "PENDING",
         "verification_status": "PENDING",
+        "verification_method": None,
         "active_scan_enabled": False,
         "created_by": actor,
         "created_at": firestore.SERVER_TIMESTAMP,
@@ -99,7 +113,9 @@ def create_domain(
         "domain_id": domain_id,
         "fqdn": fqdn,
         "verification_token": token,
+        "status": "PENDING",
         "verification_status": "PENDING",
+        "verification_method": None,
         "active_scan_enabled": False,
     }
 
@@ -147,7 +163,10 @@ def verify_domain(
     if is_verified:
         doc_ref.update(
             {
+                "status": "VERIFIED",
                 "verification_status": "VERIFIED",
+                "verification_method": VERIFICATION_METHOD_DNS_TXT,
+                "verified_by": actor,
                 "verified_at": firestore.SERVER_TIMESTAMP,
                 "active_scan_enabled": True,
             }
@@ -158,13 +177,19 @@ def verify_domain(
             event_type="PORTAL_ACTION",
             actor=actor,
             action="DOMAIN_VERIFIED",
-            details={"domain_id": domain_id, "fqdn": fqdn},
+            details={
+                "domain_id": domain_id,
+                "fqdn": fqdn,
+                "verification_method": VERIFICATION_METHOD_DNS_TXT,
+            },
         )
         return {
             "domain_id": domain_id,
             "fqdn": fqdn,
             "verified": True,
+            "status": "VERIFIED",
             "verification_status": "VERIFIED",
+            "verification_method": VERIFICATION_METHOD_DNS_TXT,
             "active_scan_enabled": True,
         }
 

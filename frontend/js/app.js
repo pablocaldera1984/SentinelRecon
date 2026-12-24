@@ -514,6 +514,19 @@ async function loadDomains() {
   renderDomains();
 }
 
+export function buildItVerificationInstructions(fqdn, token) {
+  const cleanFqdn = String(fqdn || "").trim();
+  const cleanToken = String(token || "").trim();
+  return [
+    `Hola equipo TI, necesitamos agregar un registro DNS TXT en ${cleanFqdn} para validación de propiedad de solo lectura de nuestro monitoreo de ciberseguridad (SentinelRecon). Este registro no afecta la web ni el correo electrónico.`,
+    "",
+    "Parámetros exactos:",
+    "Tipo: TXT",
+    `Host / Nombre: @ (o _sentinel-verify.${cleanFqdn})`,
+    `Valor: ${cleanToken}`,
+  ].join("\n");
+}
+
 function renderDomains() {
   const container = document.getElementById("domains-list-container");
   if (!container) return;
@@ -533,27 +546,45 @@ function renderDomains() {
 
   container.innerHTML = state.domains
     .map((dom) => {
-      const isVerified = dom.verification_status === "VERIFIED";
+      const isVerified = dom.verification_status === "VERIFIED" || dom.status === "VERIFIED";
+      const verificationMethod = String(
+        dom.verification_method || (isVerified ? "DNS_TXT" : "")
+      ).toUpperCase();
+      const isContractVerified = isVerified && verificationMethod === "CONTRACT_SIGNED";
+      const canRunActive = isVerified && dom.active_scan_enabled !== false;
       const safeId = escapeHtml(dom.domain_id);
       const safeFqdn = escapeHtml(dom.fqdn);
       const safeToken = escapeHtml(dom.verification_token);
+      const safeContractRef = escapeHtml(dom.contract_ref || "");
 
-      const statusBadge = isVerified
-        ? `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[11px] font-mono font-medium"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>VERIFIED</span>`
-        : `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] font-mono font-medium"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>PENDING</span>`;
+      let statusBadge;
+      if (isContractVerified) {
+        const contractTitle = safeContractRef
+          ? `Autorización contractual: ${safeContractRef}`
+          : "Verificado por contrato firmado";
+        statusBadge = `<span title="${contractTitle}" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[11px] font-mono font-medium"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>Verificado · Contrato</span>`;
+      } else if (isVerified) {
+        statusBadge = `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[11px] font-mono font-medium"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>Verificado · DNS TXT</span>`;
+      } else {
+        statusBadge = `<span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] font-mono font-medium"><span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>PENDING</span>`;
+      }
 
       const txtBlock = !isVerified
         ? `
           <div class="mt-4 terminal-box rounded-xl overflow-hidden">
             <div class="px-3.5 py-2 border-b border-white/[0.06] flex items-center justify-between text-[11px] text-slate-400">
               <span class="font-mono">DNS TXT • Verificación de propiedad</span>
-              <span class="text-amber-300/90">Host: <span class="font-mono">${safeFqdn}</span> o <span class="font-mono">_sentinel-verify.${safeFqdn}</span></span>
+              <span class="text-amber-300/90">Host: <span class="font-mono">@</span> (<span class="font-mono">${safeFqdn}</span>) o <span class="font-mono">_sentinel-verify.${safeFqdn}</span></span>
             </div>
             <div class="p-3.5 flex flex-wrap items-center gap-2.5">
               <code class="flex-1 text-xs font-mono text-cyan-300 break-all select-all">${safeToken}</code>
               <button type="button" data-action="copy-token" data-token="${safeToken}"
                 class="px-3 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-xs font-medium text-slate-200 border border-white/[0.09] transition whitespace-nowrap">
                 Copiar TXT
+              </button>
+              <button type="button" data-action="copy-it-instructions" data-fqdn="${safeFqdn}" data-token="${safeToken}"
+                class="px-3 py-1.5 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 text-xs font-medium text-cyan-200 border border-cyan-500/30 transition whitespace-nowrap">
+                Enviar instrucciones a TI
               </button>
               <button type="button" data-action="verify-domain" data-domain-id="${safeId}"
                 class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-obsidian-950 font-semibold text-xs transition whitespace-nowrap">
@@ -563,13 +594,13 @@ function renderDomains() {
           </div>`
         : "";
 
-      const activeBtn = isVerified
+      const activeBtn = canRunActive
         ? `<button type="button" data-action="scan-active" data-domain-id="${safeId}"
             class="px-3 py-1.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/30 text-emerald-300 text-xs font-medium transition">
             Escaneo Activo (Solo Lectura)
           </button>`
         : `<button type="button" disabled
-            title="Verifica la propiedad DNS TXT del dominio para habilitar el escaneo activo de solo lectura."
+            title="Verifica la propiedad del dominio (DNS TXT o contrato) para habilitar el escaneo activo de solo lectura."
             class="px-3 py-1.5 rounded-lg bg-white/[0.02] border border-white/[0.06] text-slate-500 text-xs font-medium cursor-not-allowed">
             Escaneo Activo (Solo Lectura)
           </button>`;
@@ -827,14 +858,21 @@ function formatAuditLogSummary(log, meta) {
       return `Dominio ${fqdn} registrado en estado PENDING`;
     case "DOMAIN_VERIFIED":
       return `Propiedad verificada vía DNS TXT para ${fqdn} (escaneo activo habilitado)`;
+    case "DOMAIN_VERIFIED_BY_CONTRACT": {
+      const refSuffix = details.contract_ref ? ` (${details.contract_ref})` : "";
+      return `Dominio ${fqdn} verificado por contrato${refSuffix} (escaneo activo habilitado)`;
+    }
     case "DOMAIN_VERIFICATION_FAILED":
       return `Verificación DNS TXT fallida para ${fqdn} (registro pendiente de propagación)`;
     case "DOMAIN_DELETED":
       return `Dominio ${fqdn} eliminado del inventario del tenant`;
     case "PASSIVE_SCAN_COMPLETED": {
       const assets = Number(details.assets_discovered || 0);
+      const findings = Number(details.findings_count || 0);
       const diffs = Number(details.diff_events_count || 0);
-      return `Escaneo pasivo completado en ${fqdn}: ${assets} activo(s) descubierto(s) y ${diffs} cambio(s)`;
+      return findings > 0
+        ? `Escaneo pasivo completado en ${fqdn}: ${assets} activo(s), ${findings} hallazgo(s) y ${diffs} cambio(s)`
+        : `Escaneo pasivo completado en ${fqdn}: ${assets} activo(s) descubierto(s) y ${diffs} cambio(s)`;
     }
     case "ACTIVE_READONLY_SCAN_COMPLETED": {
       const findings = Number(details.findings_count || 0);
@@ -866,6 +904,12 @@ function renderAuditKeyDetails(log, meta) {
     chips.push({ label: "Activo", value: details.subdomain });
   }
   if (details.code) chips.push({ label: "Código", value: details.code });
+  if (details.verification_method) {
+    chips.push({ label: "Método", value: String(details.verification_method) });
+  }
+  if (details.contract_ref) {
+    chips.push({ label: "Contrato", value: String(details.contract_ref) });
+  }
   if (details.assets_discovered !== undefined) {
     chips.push({ label: "Activos", value: String(details.assets_discovered) });
   }
@@ -1041,6 +1085,20 @@ async function handleDomainActionClick(event) {
     return;
   }
 
+  if (action === "copy-it-instructions") {
+    const fqdn = button.dataset.fqdn || "";
+    const token = button.dataset.token || "";
+    const instructions = buildItVerificationInstructions(fqdn, token);
+    try {
+      await navigator.clipboard.writeText(instructions);
+      flashCopyFeedback(button, "Enviar instrucciones a TI", "Instrucciones copiadas");
+      showToast("Instrucciones copiadas para enviar a TI.", "success");
+    } catch {
+      showToast("No se pudo copiar automáticamente. Copia el registro TXT manualmente.", "warning");
+    }
+    return;
+  }
+
   if (action === "verify-domain" && domainId) {
     button.disabled = true;
     try {
@@ -1067,7 +1125,12 @@ async function handleDomainActionClick(event) {
         method: "POST",
       });
       if (res.ok && res.data) {
-        showToast(`Escaneo pasivo completado: ${res.data.assets_saved || 0} activos registrados.`, "success");
+        const assetsCount = res.data.assets_saved || 0;
+        const findingsCount = res.data.findings_count || 0;
+        showToast(
+          `Escaneo pasivo completado: ${assetsCount} activo(s) y ${findingsCount} hallazgo(s) detectado(s).`,
+          "success"
+        );
         await Promise.all([loadSummary(), loadFindingsAndAssets(), loadAuditLogs()]);
       } else {
         showToast((res.data && res.data.detail) || "Error ejecutando escaneo pasivo.", "error");

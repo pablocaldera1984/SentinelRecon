@@ -91,9 +91,19 @@ def check_email_dns_posture(domain: str) -> Dict[str, Any]:
     clean_domain = _clean_host(domain)
     findings: List[Dict[str, Any]] = []
 
-    resolver = dns.resolver.Resolver()
-    resolver.timeout = DNS_TIMEOUT
-    resolver.lifetime = DNS_LIFETIME
+    try:
+        resolver = dns.resolver.Resolver()
+        resolver.timeout = DNS_TIMEOUT
+        resolver.lifetime = DNS_LIFETIME
+    except Exception:
+        return {
+            "domain": clean_domain,
+            "spf": {"present": False, "record": None, "query_status": "UNREACHABLE"},
+            "dmarc": {"present": False, "policy": None, "record": None, "query_status": "UNREACHABLE"},
+            "caa": {"present": False, "records": [], "query_status": "UNREACHABLE"},
+            "dnssec": {"enabled": False, "has_ds": False, "has_dnskey": False, "query_status": "UNREACHABLE"},
+            "findings": [],
+        }
 
     # --- SPF ---
     txt_status, txt_records = _query_dns_records(resolver, clean_domain, "TXT")

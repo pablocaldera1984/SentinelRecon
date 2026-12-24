@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from core.firebase_client import get_firestore_client
 from core.security import require_internal_api_key
 from services.diff_engine import LIFECYCLE_PENDING
+from services.domain_verification import evaluate_active_scan_gate
 from services.notifier import send_zero_exposure_alert
 from services.orchestrator import (
     reverify_pending_findings,
@@ -158,11 +159,8 @@ async def run_scheduled_scans():
                     }
                 )
 
-            # 2. Escaneo Activo (Solo Lectura) únicamente en dominios VERIFIED
-            is_verified = (
-                dom_data.get("verification_status") == "VERIFIED"
-                and dom_data.get("active_scan_enabled") is True
-            )
+            # 2. Escaneo Activo (Solo Lectura) únicamente en dominios autorizados (DNS_TXT o CONTRACT_SIGNED)
+            is_verified, _gate_reason = evaluate_active_scan_gate(dom_data, recheck_dns_txt=True)
             if is_verified:
                 try:
                     active_res = await run_active_readonly_scan(
