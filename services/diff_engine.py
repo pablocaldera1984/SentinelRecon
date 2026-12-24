@@ -150,6 +150,33 @@ def derive_proof_key(check_id: str, evidence: Optional[Dict[str, Any]] = None) -
     code = str(check_id or "PERIMETER_FINDING").strip().upper()
     ev = evidence if isinstance(evidence, dict) else {}
 
+    # 0. Fase E: Shadow AI, Servicios de Datos Sin Auth y Cadena de Suministro (SRI)
+    if code == "SHADOW_AI_UNAUTH_EXPOSED":
+        svc = str(ev.get("service") or "ai").strip().lower()
+        port_val = str(ev.get("port") or "").strip()
+        return f"ai:{svc}:{port_val}" if port_val else f"ai:{svc}"
+
+    if code == "DATA_SERVICE_UNAUTH_EXPOSED":
+        svc = str(ev.get("service") or "data").strip().lower()
+        bucket = str(ev.get("bucket_url") or "").strip().lower().rstrip("/")
+        if bucket:
+            return f"data:{svc}:{bucket}"
+        ip_or_sub = str(ev.get("ip") or ev.get("subdomain") or "").strip().lower()
+        port_val = str(ev.get("port") or "").strip()
+        return f"data:{svc}:{ip_or_sub}:{port_val}"
+
+    if code == "DEAD_SCRIPT_INFRASTRUCTURE_HIJACKING":
+        s_dom = str(ev.get("script_domain") or "").strip().lower().rstrip(".")
+        return f"dead_script={s_dom}" if s_dom else "dead_script"
+
+    if code == "EXTERNAL_SCRIPT_MISSING_SRI":
+        domains = ev.get("script_domains") or []
+        if isinstance(domains, list) and domains:
+            norm_doms = sorted({str(d).strip().lower().rstrip(".") for d in domains if str(d).strip()})
+            if norm_doms:
+                return "missing_sri=" + ",".join(norm_doms[:5])
+        return "missing_sri"
+
     # 1. Puertos expuestos (TCP)
     if ev.get("ip") and ev.get("port") is not None:
         clean_ip = str(ev["ip"]).strip().lower()

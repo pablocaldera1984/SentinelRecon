@@ -25,6 +25,14 @@ from modules.shadow_api_and_debug_scanner import (
     scan_shadow_apis_and_debug,
     scan_shadow_apis_and_debug_batch,
 )
+from modules.shadow_ai_and_data_scanner import (
+    scan_shadow_ai_and_data,
+    scan_shadow_ai_and_data_batch,
+)
+from modules.supply_chain_sri_scanner import (
+    scan_supply_chain_sri,
+    scan_supply_chain_sri_batch,
+)
 from modules.web_scanner import get_ssl_certificate_info
 from services.active_checks import (
     check_critical_ports_exposed,
@@ -364,12 +372,18 @@ async def run_active_readonly_scan(
     if not spf_record and isinstance(dns_posture, dict):
         spf_record = (dns_posture.get("spf") or {}).get("record")
 
-    auth_surface_by_sub, phase_d_shadow_res = await asyncio.gather(
+    auth_surface_by_sub, phase_d_shadow_res, phase_e_ai_data_res, phase_e_sri_res = await asyncio.gather(
         scan_auth_surface_batch(
             non_wildcard_assets=non_wildcard_assets,
             spf_record=spf_record,
         ),
         scan_shadow_apis_and_debug_batch(
+            non_wildcard_assets=non_wildcard_assets,
+        ),
+        scan_shadow_ai_and_data_batch(
+            non_wildcard_assets=non_wildcard_assets,
+        ),
+        scan_supply_chain_sri_batch(
             non_wildcard_assets=non_wildcard_assets,
         ),
     )
@@ -429,6 +443,12 @@ async def run_active_readonly_scan(
         all_raw_findings.append(raw_finding)
 
     for raw_finding in (phase_d_shadow_res or {}).get("raw_findings") or []:
+        all_raw_findings.append(raw_finding)
+
+    for raw_finding in (phase_e_ai_data_res or {}).get("raw_findings") or []:
+        all_raw_findings.append(raw_finding)
+
+    for raw_finding in (phase_e_sri_res or {}).get("raw_findings") or []:
         all_raw_findings.append(raw_finding)
 
     enriched_findings_batch: List[Dict[str, Any]] = []
@@ -608,6 +628,8 @@ async def run_active_readonly_scan(
             "auth_surface_by_subdomain": auth_surface_by_sub,
             "dangling_dns_by_subdomain": (phase_c_dangling_res or {}).get("by_subdomain") or {},
             "shadow_apis_by_subdomain": (phase_d_shadow_res or {}).get("by_subdomain") or {},
+            "shadow_ai_data_by_subdomain": (phase_e_ai_data_res or {}).get("by_subdomain") or {},
+            "supply_chain_sri_by_subdomain": (phase_e_sri_res or {}).get("by_subdomain") or {},
         },
     }
 
@@ -832,6 +854,52 @@ async def _recheck_single_pending_finding(
             allow_intro,
         )
         for rf in debug_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code in ("SHADOW_AI_UNAUTH_EXPOSED", "DATA_SERVICE_UNAUTH_EXPOSED"):
+        target_ips: List[str] = []
+        ev_ip = str(ev.get("ip") or "").strip()
+        if ev_ip:
+            target_ips.append(ev_ip)
+        asset_cname: Optional[str] = None
+        asset_buckets: List[str] = []
+        if ev.get("bucket_url"):
+            asset_buckets.append(str(ev["bucket_url"]))
+        for asset in tenant_assets:
+            a_sub = str(asset.get("subdomain") or "").strip().lower().rstrip(".")
+            if a_sub == target_sub:
+                asset_cname = asset.get("cname") or asset_cname
+                for ip in asset.get("ips") or []:
+                    clean_ip = str(ip or "").strip()
+                    if clean_ip and clean_ip not in target_ips:
+                        target_ips.append(clean_ip)
+                for b_url in asset.get("bucket_urls") or []:
+                    if str(b_url) not in asset_buckets:
+                        asset_buckets.append(str(b_url))
+        ai_data_res = await asyncio.to_thread(
+            scan_shadow_ai_and_data,
+            target_sub,
+            target_ips,
+            asset_cname,
+            asset_buckets or None,
+            False,
+        )
+        for rf in ai_data_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code in ("DEAD_SCRIPT_INFRASTRUCTURE_HIJACKING", "EXTERNAL_SCRIPT_MISSING_SRI"):
+        sri_res = await asyncio.to_thread(scan_supply_chain_sri, target_sub, False)
+        for rf in sri_res.get("findings") or []:
             rechecked_enriched.append(
                 build_deterministic_finding(
                     rf,

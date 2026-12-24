@@ -11,6 +11,8 @@ VALID_CATEGORIES = (
     "PORT_EXPOSURE",
     "AUTH_SURFACE",
     "SHADOW_API",
+    "SHADOW_AI",
+    "SUPPLY_CHAIN",
 )
 
 VALID_COMPLIANCE_PROFILES = ("GLOBAL", "US_NIST_SOC2", "CL_ANCI")
@@ -74,6 +76,12 @@ def _infer_category(code: str, raw_category: Any) -> str:
         return cat
 
     c = code.upper()
+    if any(k in c for k in ("SHADOW_AI_UNAUTH", "OLLAMA", "VLLM", "MLFLOW", "JUPYTER")):
+        return "SHADOW_AI"
+    if any(k in c for k in ("DEAD_SCRIPT", "MISSING_SRI", "SUPPLY_CHAIN")):
+        return "SUPPLY_CHAIN"
+    if "DATA_SERVICE_UNAUTH" in c:
+        return "PORT_EXPOSURE"
     if any(k in c for k in ("ENV_FILE", "GIT_HEAD", "ACTUATOR", "OPENAPI", "GRAPHQL", "SWAGGER")):
         return "SHADOW_API"
     if any(k in c for k in ("AUTH", "BASIC_AUTH", "ORIGIN_IP_BYPASS", "LOGIN", "PANEL")):
@@ -132,6 +140,14 @@ def _resolve_compliance_reference(
                 "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) "
                 "y Ley N° 21.719 (Prevención de exposición de configuración y APIs)."
             ),
+            "SHADOW_AI": (
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos y 9 Básicos ANCI #5 Asegurar Redes) "
+                "y Ley N° 21.719 (Gobernanza de modelos de IA y protección de datos)."
+            ),
+            "SUPPLY_CHAIN": (
+                "Ley N° 21.663 (Art. 8 Gestión de Riesgos en Terceros / Cadena de Suministro) "
+                "y Ley N° 21.719 (Integridad de aplicaciones web)."
+            ),
         }
         return cl_map[cat]
 
@@ -163,6 +179,14 @@ def _resolve_compliance_reference(
             "SHADOW_API": (
                 "OWASP API Security Top 10 (API8/API9), OWASP ASVS (V14 Configuration), "
                 "NIST CSF 2.0 (ID.AM / PR.PS-01) & SOC 2 (CC6.6 / CC6.7)."
+            ),
+            "SHADOW_AI": (
+                "OWASP Top 10 for LLM Applications, NIST AI RMF / NIST CSF 2.0 (PR.AA / PR.IR-01) "
+                "& SOC 2 (CC6.1 / CC6.6)."
+            ),
+            "SUPPLY_CHAIN": (
+                "W3C Subresource Integrity (SRI), OWASP ASVS (V14.2 Dependency & Integrity), "
+                "NIST CSF 2.0 (GV.SC Supply Chain) & SOC 2 (CC6.6 / CC9.2)."
             ),
         }
         return us_map[cat]
@@ -204,6 +228,13 @@ def _resolve_compliance_reference(
         "SHADOW_API": (
             "OWASP API Security Top 10 (API8 Security Misconfiguration / API9 Improper Inventory), "
             "OWASP ASVS (V14), NIST CSF 2.0 (PR.PS / ID.AM) & SOC 2 (CC6.6)."
+        ),
+        "SHADOW_AI": (
+            "OWASP Top 10 for LLM Applications, NIST AI RMF, NIST CSF 2.0 (ID.AM / PR.AA) & SOC 2 (CC6.6)."
+        ),
+        "SUPPLY_CHAIN": (
+            "W3C Subresource Integrity (SRI), OWASP Client-Side Supply Chain Security, "
+            "NIST CSF 2.0 (GV.SC) & SOC 2 (CC6.6)."
         ),
     }
     return global_map[cat]
@@ -336,6 +367,106 @@ def _build_rule_payload(
                 "Revisar periódicamente que el panel solo sea accesible para los perfiles autorizados.",
             ],
             "compliance_reference": _resolve_compliance_reference("AUTH_SURFACE", c, compliance_profile),
+        }
+
+    # =====================================================================
+    # Fase E: Shadow AI, Servicios de Datos Sin Auth y Cadena de Suministro SRI
+    # =====================================================================
+
+    if c == "SHADOW_AI_UNAUTH_EXPOSED":
+        svc = evidence.get("service") or "Servicio de IA"
+        port_num = evidence.get("port")
+        port_txt = f":{port_num}" if port_num else ""
+        return {
+            "title": f"Servicio Shadow AI Expuesto Sin Autenticación ({svc}{port_txt})",
+            "severity": "CRITICAL",
+            "category": "SHADOW_AI",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"Se detectó una instancia de {svc} accesible públicamente sin autenticación en "
+                    f"'{target}{port_txt}', exponiendo modelos, experimentos o ejecución interactiva."
+                )
+            ),
+            "remediation_steps": [
+                f"Restringir de inmediato el acceso a '{target}{port_txt}' mediante firewall/VPC privada o VPN (bloquear 0.0.0.0/0).",
+                f"Habilitar autenticación robusta (reverse proxy con SSO/2FA o tokens obligatorios) frente a {svc}.",
+                "Registrar el servicio en el inventario oficial de IA corporativa y monitorear uso no autorizado.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SHADOW_AI", c, compliance_profile),
+        }
+
+    if c == "DATA_SERVICE_UNAUTH_EXPOSED":
+        svc = evidence.get("service") or "Servicio de Datos"
+        port_num = evidence.get("port")
+        bucket_url = evidence.get("bucket_url")
+        target_label = bucket_url or (f"{target}:{port_num}" if port_num else target)
+        return {
+            "title": f"Servicio de Datos Expuesto Sin Autenticación ({svc})",
+            "severity": "CRITICAL",
+            "category": "PORT_EXPOSURE",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El servicio de datos {svc} en '{target_label}' respondió positivamente a una sonda "
+                    "de solo lectura sin exigir autenticación."
+                )
+            ),
+            "remediation_steps": (
+                [
+                    f"Deshabilitar inmediatamente el acceso público y el listado anónimo (Block Public Access / IAM privado) en '{bucket_url}'.",
+                    "Auditar logs de acceso del bucket para identificar descargas o listados no autorizados.",
+                ]
+                if bucket_url
+                else [
+                    f"Bloquear inmediatamente el puerto {port_num}/TCP de {svc} desde internet (0.0.0.0/0) y mover el servicio a red privada.",
+                    f"Habilitar autenticación obligatoria y cifrado TLS en {svc} (ACL/contraseña fuerte en Redis, auth/RBAC en MongoDB y Elasticsearch).",
+                    "Auditar accesos recientes y verificar el cierre mediante re-escaneo determinista.",
+                ]
+            ),
+            "compliance_reference": _resolve_compliance_reference("PORT_EXPOSURE", c, compliance_profile),
+        }
+
+    if c == "DEAD_SCRIPT_INFRASTRUCTURE_HIJACKING":
+        dead_dom = evidence.get("script_domain") or "dominio externo inexistente"
+        return {
+            "title": f"Secuestro Potencial de Script Externo sin SRI ({dead_dom} — NXDOMAIN)",
+            "severity": "CRITICAL",
+            "category": "SUPPLY_CHAIN",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' incluye etiquetas <script src> sin integridad SRI apuntando al dominio "
+                    f"inexistente '{dead_dom}' (NXDOMAIN), permitiendo ejecución de código arbitrario en navegadores si el dominio es registrado por terceros."
+                )
+            ),
+            "remediation_steps": [
+                f"Eliminar de inmediato las referencias <script> hacia '{dead_dom}' en el HTML y plantillas de '{target}'.",
+                "Alojar dependencias JavaScript críticas en infraestructura propia o aplicar Subresource Integrity (integrity='sha384-...' crossorigin='anonymous').",
+                "Endurecer la cabecera Content-Security-Policy (script-src) removiendo dominios obsoletos.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SUPPLY_CHAIN", c, compliance_profile),
+        }
+
+    if c == "EXTERNAL_SCRIPT_MISSING_SRI":
+        missing_count = evidence.get("missing_sri_count") or "múltiples"
+        domains_str = ", ".join((evidence.get("script_domains") or [])[:5]) or "terceros"
+        return {
+            "title": "Scripts Externos de Terceros Sin Subresource Integrity (SRI)",
+            "severity": _normalize_severity(raw_finding.get("severity"), default="LOW"),
+            "category": "SUPPLY_CHAIN",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' carga {missing_count} script(s) de terceros ({domains_str}) "
+                    "sin atributo integrity válido (sha256/sha384/sha512) y crossorigin."
+                )
+            ),
+            "remediation_steps": [
+                f"Agregar atributos integrity ('sha384-...') y crossorigin='anonymous' a los scripts estáticos cargados desde terceros en '{target}'.",
+                "Fijar versiones inmutables (pinning) o auto-alojar librerías críticas y definir una política Content-Security-Policy (script-src) estricta.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("SUPPLY_CHAIN", c, compliance_profile),
         }
 
     # =====================================================================
