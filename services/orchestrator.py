@@ -10,6 +10,14 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from firebase_admin import firestore
 
 from modules.auth_surface_scanner import scan_auth_surface, scan_auth_surface_batch
+from modules.dangling_dns_scanner import (
+    audit_dangling_dns_and_cloud_ip,
+    check_cloud_ip_takeover,
+    check_dangling_cname,
+    check_dangling_mx,
+    check_dangling_ns,
+    run_dangling_dns_and_cloud_takeover_batch,
+)
 from modules.dangling_ip_checker import check_dangling_ip
 from modules.dns_scanner import scan_dns_email
 from modules.passive_subdomain_scanner import run_deep_passive_enumeration
@@ -334,11 +342,15 @@ async def run_active_readonly_scan(
                 False,
             )
 
-    dns_posture, ssl_posture, dangling_results, active_checks_res = await asyncio.gather(
+    dns_posture, ssl_posture, dangling_results, active_checks_res, phase_c_dangling_res = await asyncio.gather(
         scan_dns_email(fqdn),
         asyncio.to_thread(get_ssl_certificate_info, fqdn),
         asyncio.gather(*[_run_dangling_check(sub) for sub in non_wildcard_targets]),
         run_active_checks_suite(fqdn=fqdn, non_wildcard_assets=non_wildcard_assets),
+        run_dangling_dns_and_cloud_takeover_batch(
+            non_wildcard_assets=non_wildcard_assets,
+            tenant_root_domains=tenant_root_domains,
+        ),
     )
 
     # Fase A: Superficie de Autenticación, WAF/Rate-Limit y Origin IP Bypass (solo no-wildcard)
@@ -402,6 +414,9 @@ async def run_active_readonly_scan(
             all_raw_findings.append({**raw_finding, "subdomain": sub})
 
     for raw_finding in (active_checks_res or {}).get("raw_findings") or []:
+        all_raw_findings.append(raw_finding)
+
+    for raw_finding in (phase_c_dangling_res or {}).get("raw_findings") or []:
         all_raw_findings.append(raw_finding)
 
     enriched_findings_batch: List[Dict[str, Any]] = []
@@ -579,6 +594,7 @@ async def run_active_readonly_scan(
             "ssl_by_subdomain": ssl_by_sub,
             "http_headers_by_subdomain": (active_checks_res or {}).get("http_headers_by_subdomain") or {},
             "auth_surface_by_subdomain": auth_surface_by_sub,
+            "dangling_dns_by_subdomain": (phase_c_dangling_res or {}).get("by_subdomain") or {},
         },
     }
 
@@ -619,6 +635,64 @@ async def _recheck_single_pending_finding(
             rechecked_enriched.append(
                 build_deterministic_finding(
                     {**rf, "subdomain": target_sub},
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code == "DANGLING_NS":
+        ns_res = await asyncio.to_thread(check_dangling_ns, target_sub, None, False)
+        for rf in ns_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code in ("DANGLING_CNAME_TAKEOVER", "DANGLING_CNAME_MITIGATED"):
+        cname_res = await asyncio.to_thread(check_dangling_cname, target_sub, None, False)
+        for rf in cname_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code == "DANGLING_MX":
+        mx_res = await asyncio.to_thread(check_dangling_mx, target_sub, None, False)
+        for rf in mx_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
+                    tenant_ai_enabled=tenant_ai_enabled,
+                    compliance_profile=compliance_profile,
+                )
+            )
+    elif code == "CLOUD_IP_TAKEOVER":
+        target_ips: List[str] = []
+        ev_ip = str(ev.get("ip") or "").strip()
+        if ev_ip:
+            target_ips.append(ev_ip)
+        for asset in tenant_assets:
+            a_sub = str(asset.get("subdomain") or "").strip().lower().rstrip(".")
+            if a_sub == target_sub:
+                for ip in asset.get("ips") or []:
+                    clean_ip = str(ip or "").strip()
+                    if clean_ip and clean_ip not in target_ips:
+                        target_ips.append(clean_ip)
+        cloud_res = await asyncio.to_thread(
+            check_cloud_ip_takeover,
+            target_sub,
+            target_ips,
+            tenant_root_domains,
+            None,
+            False,
+        )
+        for rf in cloud_res.get("findings") or []:
+            rechecked_enriched.append(
+                build_deterministic_finding(
+                    rf,
                     tenant_ai_enabled=tenant_ai_enabled,
                     compliance_profile=compliance_profile,
                 )

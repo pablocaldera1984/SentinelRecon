@@ -196,7 +196,32 @@ def derive_proof_key(check_id: str, evidence: Optional[Dict[str, Any]] = None) -
 
         return "|".join(parts) if parts else code.lower()
 
-    # 4. Dangling IP / Redirect Takeover
+    # 4. Dangling DNS (Fase C: Cloud IP Takeover, NS, CNAME, MX) y Dangling IP / Redirect
+    if code == "CLOUD_IP_TAKEOVER":
+        provider = str(ev.get("cloud_provider") or "cloud").strip().lower()
+        ip_val = str(ev.get("ip") or "").strip().lower()
+        return f"cloud:{provider}:{ip_val}" if ip_val else f"cloud:{provider}"
+
+    if code == "DANGLING_NS":
+        ns_list = ev.get("orphan_nameservers") or ev.get("nameservers") or []
+        if isinstance(ns_list, list) and ns_list:
+            norm_ns = sorted({str(n).strip().lower().rstrip(".") for n in ns_list if str(n).strip()})
+            if norm_ns:
+                return "ns=" + ",".join(norm_ns[:5])
+        return "dangling_ns"
+
+    if code in ("DANGLING_CNAME_TAKEOVER", "DANGLING_CNAME_MITIGATED"):
+        terminal = str(ev.get("terminal_target") or "").strip().lower().rstrip(".")
+        return f"cname={terminal}" if terminal else code.lower()
+
+    if code == "DANGLING_MX":
+        mx_list = ev.get("orphan_mx_targets") or []
+        if isinstance(mx_list, list) and mx_list:
+            norm_mx = sorted({str(m).strip().lower().rstrip(".") for m in mx_list if str(m).strip()})
+            if norm_mx:
+                return "mx=" + ",".join(norm_mx[:5])
+        return "dangling_mx"
+
     if code == "POSSIBLE_DANGLING_IP_TAKEOVER":
         names: Set[str] = set()
         for field in ("cert_cn", "cert_san", "foreign_domains"):

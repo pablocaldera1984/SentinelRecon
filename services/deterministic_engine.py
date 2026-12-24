@@ -163,6 +163,10 @@ def _resolve_compliance_reference(
         return "OWASP ASVS (V2 Authentication / MFA), RFC 7617, NIST CSF 2.0 (PR.AA) & SOC 2 (CC6.1)."
     if c == "ORIGIN_IP_BYPASS_CONFIRMED":
         return "OWASP Edge/WAF Bypass Prevention, NIST CSF 2.0 (PR.IR-01), SOC 2 (CC6.6) & CISA Edge Hardening."
+    if c == "CLOUD_IP_TAKEOVER":
+        return "RFC 9525 (TLS SAN dNSName Identity), OWASP WSTG (Subdomain Takeover), NIST CSF 2.0 (ID.AM / PR.IR) & SOC 2 (CC6.6)."
+    if c in ("DANGLING_NS", "DANGLING_CNAME_TAKEOVER", "DANGLING_CNAME_MITIGATED", "DANGLING_MX"):
+        return "OWASP WSTG (Subdomain & DNS Takeover), NIST CSF 2.0 (ID.AM-01 / PR.IR-01) & SOC 2 (CC6.6)."
 
     global_map = {
         "AUTH_SURFACE": (
@@ -317,6 +321,125 @@ def _build_rule_payload(
                 "Revisar periódicamente que el panel solo sea accesible para los perfiles autorizados.",
             ],
             "compliance_reference": _resolve_compliance_reference("AUTH_SURFACE", c, compliance_profile),
+        }
+
+    # =====================================================================
+    # Fase C: Dangling DNS (NS, CNAME, MX) y Cloud IP Takeover (RFC 9525)
+    # =====================================================================
+
+    if c == "DANGLING_NS":
+        orphan_ns = ", ".join((evidence.get("orphan_nameservers") or evidence.get("nameservers") or [])[:5]) or "nameserver huérfano"
+        return {
+            "title": "Delegación NS Huérfana (Riesgo Crítico de Secuestro Total de Subzona)",
+            "severity": "CRITICAL",
+            "category": "DANGLING_IP",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"La subzona '{target}' posee registros NS delegados hacia servidores inexistentes o sin autoridad "
+                    f"({orphan_ns}), permitiendo el secuestro completo de todos los registros bajo la subzona."
+                )
+            ),
+            "remediation_steps": [
+                f"Eliminar de inmediato los registros NS huérfanos de '{target}' en la zona DNS padre.",
+                "Si la subzona sigue en uso, migrar la delegación a nameservers activos bajo control exclusivo del tenant.",
+                "Verificar resolución SOA/NS limpia y confirmar la remediación mediante re-escaneo determinista.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("DANGLING_IP", c, compliance_profile),
+        }
+
+    if c == "DANGLING_CNAME_TAKEOVER":
+        terminal = evidence.get("terminal_target") or "destino huérfano"
+        provider = evidence.get("cloud_provider") or "servicio cloud"
+        return {
+            "title": f"CNAME Huérfano Explotable en {provider} (Subdomain Takeover Crítico)",
+            "severity": "CRITICAL",
+            "category": "DANGLING_IP",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El subdominio '{target}' resuelve vía CNAME hacia '{terminal}' ({provider}) en estado "
+                    "no aprovisionado/NXDOMAIN sin salvaguarda de propiedad verificada."
+                )
+            ),
+            "remediation_steps": [
+                f"Eliminar de inmediato el registro CNAME huérfano de '{target}' en el proveedor DNS autoritativo.",
+                f"Si el servicio en {provider} fue dado de baja, auditar otros CNAMEs y certificados asociados al mismo recurso.",
+                "Para recursos Azure activos, mantener siempre el registro TXT 'asuid.<subdominio>' de verificación de propiedad.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("DANGLING_IP", c, compliance_profile),
+        }
+
+    if c == "CLOUD_IP_TAKEOVER":
+        provider = evidence.get("cloud_provider") or "Nube Pública"
+        ip_addr = evidence.get("ip") or "IP cloud"
+        sans = ", ".join((evidence.get("observed_san_dns_names") or [])[:4]) or "SAN ajeno"
+        return {
+            "title": f"Cloud IP Takeover Confirmado en {provider} (Descalce Estricto SAN RFC 9525)",
+            "severity": "CRITICAL",
+            "category": "DANGLING_IP",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El activo '{target}' apunta a la IP {ip_addr} de {provider}, pero el certificado TLS servido "
+                    f"presenta SAN dNSName de terceros ({sans}) sin coincidencia RFC 9525 para el tenant "
+                    "(IP reciclada asignada a otro cliente cloud)."
+                )
+            ),
+            "remediation_steps": [
+                f"Eliminar o actualizar de inmediato el registro DNS A/AAAA de '{target}' que apunta a la IP reciclada {ip_addr} ({provider}).",
+                "Liberar IPs elásticas/estáticas únicamente después de borrar los registros DNS que las referencian.",
+                "Validar en el siguiente escaneo que el certificado TLS en puerto 443 presente un SAN dNSName perteneciente al tenant.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("DANGLING_IP", c, compliance_profile),
+        }
+
+    if c == "DANGLING_MX":
+        orphan_mx = ", ".join((evidence.get("orphan_mx_targets") or [])[:5]) or "destino MX inexistente"
+        return {
+            "title": "Registros MX Huérfanos Apuntando a Infraestructura Inexistente",
+            "severity": "HIGH",
+            "category": "DANGLING_IP",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El dominio o subzona '{target}' mantiene registros MX apuntando a destinos NXDOMAIN "
+                    f"({orphan_mx}), exponiendo la recepción de correo corporativo a secuestro o pérdida."
+                )
+            ),
+            "remediation_steps": [
+                f"Eliminar los registros MX obsoletos ({orphan_mx}) de la zona DNS de '{target}'.",
+                "Si el dominio no recibe correo, publicar un registro Null MX conforme a RFC 7505 ('MX 0 .').",
+                "Confirmar que SPF y DMARC estén alineados con los servidores de correo vigentes.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("DANGLING_IP", c, compliance_profile),
+        }
+
+    if c == "DANGLING_CNAME_MITIGATED":
+        terminal = evidence.get("terminal_target") or "destino huérfano"
+        safeguard_rec = evidence.get("safeguard_record")
+        safeguard_note = (
+            f" (mitigado parcialmente por salvaguarda TXT '{safeguard_rec}')"
+            if safeguard_rec
+            else " (pendiente de validación de propiedad del destino)"
+        )
+        return {
+            "title": "CNAME Huérfano Detectado (Mitigación Parcial / Pendiente de Limpieza)",
+            "severity": "HIGH",
+            "category": "DANGLING_IP",
+            "deterministic_summary": (
+                raw_finding.get("summary")
+                or (
+                    f"El subdominio '{target}' apunta mediante CNAME hacia '{terminal}' en estado NXDOMAIN"
+                    f"{safeguard_note}."
+                )
+            ),
+            "remediation_steps": [
+                f"Eliminar el registro CNAME obsoleto de '{target}' hacia '{terminal}' en la zona DNS autoritativa.",
+                "Conservar las salvaguardas TXT (como 'asuid.<subdominio>' en Azure) hasta completar la retirada del CNAME.",
+                "Re-verificar en el siguiente escaneo que el registro huérfano haya sido removido.",
+            ],
+            "compliance_reference": _resolve_compliance_reference("DANGLING_IP", c, compliance_profile),
         }
 
     # =====================================================================

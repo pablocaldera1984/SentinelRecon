@@ -11,6 +11,11 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.x509.oid import ExtensionOID, NameOID
 
+from modules.dangling_dns_scanner import (
+    _san_belongs_to_tenant_rfc9525,
+    match_dnsname_rfc9525,
+)
+
 TLS_TIMEOUT = 5.0
 HTTP_TIMEOUT = 5.0
 USER_AGENT = "SentinelRecon-ReadOnlyAudit/2.4"
@@ -157,12 +162,14 @@ def check_dangling_ip(
     tls_mismatch = False
     external_redirect = False
 
-    # Regla 1: Verificación TLS/SNI vs Hostname en puerto 443
+    # Regla 1: Verificación TLS/SNI estricta contra SAN dNSName (RFC 9525; ignora CN)
     cert_info = _inspect_tls_certificate(clean_sub)
-    if cert_info and cert_info.get("domains"):
+    if cert_info and cert_info.get("san"):
+        san_names = cert_info["san"]
         cert_matches_tenant = any(
-            _host_belongs_to_tenant(cert_domain, normalized_roots)
-            for cert_domain in cert_info["domains"]
+            match_dnsname_rfc9525(clean_sub, san_name)
+            or _san_belongs_to_tenant_rfc9525(san_name, normalized_roots)
+            for san_name in san_names
         )
         if not cert_matches_tenant:
             tls_mismatch = True
@@ -173,12 +180,13 @@ def check_dangling_ip(
                     "evidence": {
                         "subdomain": clean_sub,
                         "cert_cn": cert_info["cn"],
-                        "cert_san": cert_info["san"],
+                        "cert_san": san_names,
                         "tenant_root_domains": normalized_roots,
+                        "cn_ignored_per_rfc9525": True,
                     },
                     "summary": (
-                        f"El certificado TLS en {clean_sub}:443 pertenece a dominios ajenos al tenant "
-                        f"({', '.join(cert_info['domains'][:5])})."
+                        f"El certificado TLS en {clean_sub}:443 presenta SAN dNSName ajenos al tenant "
+                        f"({', '.join(san_names[:5])}) conforme a RFC 9525."
                     ),
                 }
             )
