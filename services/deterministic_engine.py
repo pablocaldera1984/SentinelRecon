@@ -1,6 +1,9 @@
 # services/deterministic_engine.py
 """Motor de clasificación y remediación 100% determinista (Garantía Cero IA por defecto)."""
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
+from modules.ctem_prioritizer import prioritize_finding
+from modules.threat_intel_feeds import ThreatIntelIndex
 
 VALID_SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 VALID_CATEGORIES = (
@@ -967,8 +970,10 @@ def build_deterministic_finding(
     raw_finding: Dict[str, Any],
     tenant_ai_enabled: bool = False,
     compliance_profile: str = DEFAULT_COMPLIANCE_PROFILE,
+    asset_context: Optional[Dict[str, Any]] = None,
+    threat_intel_index: Optional[ThreatIntelIndex] = None,
 ) -> Dict[str, Any]:
-    """Construye un hallazgo estructurado mediante reglas puras de Python.
+    """Construye un hallazgo estructurado mediante reglas puras de Python y priorización CTEM/SSVC.
 
     Garantía Cero IA: cuando tenant_ai_enabled es False, jamás importa ni invoca
     google.genai, core/report_ai.py ni core/cti_notifier.py.
@@ -991,12 +996,28 @@ def build_deterministic_finding(
         default=rule_output["severity"],
     )
 
+    prioritization_input = dict(raw_finding)
+    prioritization_input["code"] = code
+    prioritization_input["severity"] = final_severity
+    prioritization_input["evidence"] = evidence
+    ctem = prioritize_finding(
+        finding=prioritization_input,
+        asset_context=asset_context,
+        threat_intel_index=threat_intel_index,
+    )
+
     result: Dict[str, Any] = {
         "code": code,
         "subdomain": target,
         "title": rule_output["title"],
         "severity": final_severity,
         "category": rule_output["category"],
+        "ctem_priority": ctem["ctem_priority"],
+        "ssvc_decision": ctem["ssvc_decision"],
+        "priority_layer": ctem["priority_layer"],
+        "ssvc_vector": ctem["ssvc_vector"],
+        "priority_reason": ctem["priority_reason"],
+        "threat_intel_context": ctem["threat_intel_context"],
         "deterministic_summary": rule_output["deterministic_summary"],
         "summary": rule_output["deterministic_summary"],
         "remediation_steps": list(rule_output["remediation_steps"]),
@@ -1013,6 +1034,8 @@ def evaluate_auth_surface_findings(
     auth_scan_result: Dict[str, Any],
     compliance_profile: str = DEFAULT_COMPLIANCE_PROFILE,
     tenant_ai_enabled: bool = False,
+    asset_context: Optional[Dict[str, Any]] = None,
+    threat_intel_index: Optional[ThreatIntelIndex] = None,
 ) -> List[Dict[str, Any]]:
     """Convierte el resultado estructurado de auth_surface_scanner.py en hallazgos deterministas."""
     if not isinstance(auth_scan_result, dict):
@@ -1144,11 +1167,19 @@ def evaluate_auth_surface_findings(
             }
         )
 
+    merged_asset_ctx = dict(asset_context or {})
+    merged_asset_ctx.setdefault("waf_cdn_detected", waf_detected)
+    if waf_provider:
+        merged_asset_ctx.setdefault("waf_cdn_provider", waf_provider)
+    merged_asset_ctx.setdefault("rate_limit_headers_present", rate_limit_present)
+
     return [
         build_deterministic_finding(
             rf,
             tenant_ai_enabled=tenant_ai_enabled,
             compliance_profile=profile,
+            asset_context=merged_asset_ctx,
+            threat_intel_index=threat_intel_index,
         )
         for rf in raw_findings
     ]

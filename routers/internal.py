@@ -186,13 +186,15 @@ async def run_scheduled_scans():
 
                     for finding in active_res.get("findings") or []:
                         sev = str(finding.get("severity") or "").upper()
+                        ctem_prio = str(finding.get("ctem_priority") or "").upper()
                         lifecycle = str(finding.get("lifecycle_status") or "").strip().upper()
                         if finding.get("subdomain"):
                             forbidden_tokens.add(str(finding["subdomain"]))
                         if finding.get("code"):
                             forbidden_tokens.add(str(finding["code"]))
                         # Histéresis 2-de-2: nunca notificar en PENDING_CONFIRMATION ni repetir ya confirmados
-                        if sev in ("CRITICAL", "HIGH") and lifecycle != LIFECYCLE_PENDING:
+                        is_high_or_p0_p1 = sev in ("CRITICAL", "HIGH") or ctem_prio in ("P0", "P1")
+                        if is_high_or_p0_p1 and lifecycle != LIFECYCLE_PENDING:
                             if not lifecycle or finding.get("just_confirmed") is True:
                                 tenant_high_crit_findings.append(finding)
                 except Exception as exc:

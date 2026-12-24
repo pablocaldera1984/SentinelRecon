@@ -365,6 +365,13 @@ def _is_hysteresis_severity(severity: Any) -> bool:
     return str(severity or "").strip().upper() in HYSTERESIS_SEVERITIES
 
 
+def _requires_hysteresis(finding: Dict[str, Any]) -> bool:
+    """Evalúa si un hallazgo requiere histéresis 2-de-2 (CRITICAL/HIGH o CTEM P0/P1)."""
+    sev = str(finding.get("severity") or "").strip().upper()
+    ctem_prio = str(finding.get("ctem_priority") or "").strip().upper()
+    return sev in HYSTERESIS_SEVERITIES or ctem_prio in ("P0", "P1")
+
+
 def _infer_existing_lifecycle(doc: Dict[str, Any]) -> str:
     explicit = str(doc.get("lifecycle_status") or "").strip().upper()
     if explicit in VALID_LIFECYCLE_STATUSES:
@@ -446,6 +453,8 @@ def apply_reverification_outcome(
                 "finding_key": finding_key,
                 "code": code,
                 "severity": sev,
+                "ctem_priority": doc.get("ctem_priority"),
+                "priority_reason": doc.get("priority_reason"),
                 "subdomain": sub,
                 "title": doc.get("title") or code,
                 "category": doc.get("category"),
@@ -555,8 +564,7 @@ def reconcile_findings_lifecycle(
     # 3. Procesar hallazgos presentes en el escaneo actual
     for fkey, curr in current_by_key.items():
         prev = existing_by_key.get(fkey)
-        sev = str(curr.get("severity") or "MEDIUM").strip().upper()
-        needs_hysteresis = _is_hysteresis_severity(sev)
+        needs_hysteresis = _requires_hysteresis(curr)
         doc_id = prev["doc_id"] if prev else fkey
         prev_lifecycle = _infer_existing_lifecycle(prev) if prev else None
 
@@ -939,11 +947,11 @@ def compute_perimeter_diff(
                     }
                 )
 
-    # 5. NEW_HIGH_RISK_FINDING (respeta histéresis 2-de-2 para suprimir notificaciones prematuras)
+    # 5. NEW_HIGH_RISK_FINDING (respeta histéresis 2-de-2 en CRITICAL/HIGH y CTEM P0/P1)
     for finding in new_findings or []:
-        sev = str(finding.get("severity") or "").strip().upper()
-        if sev not in HYSTERESIS_SEVERITIES:
+        if not _requires_hysteresis(finding):
             continue
+        sev = str(finding.get("severity") or "HIGH").strip().upper()
 
         lifecycle = str(finding.get("lifecycle_status") or "").strip().upper() or None
         just_confirmed = finding.get("just_confirmed")
@@ -969,6 +977,10 @@ def compute_perimeter_diff(
             details["lifecycle_status"] = lifecycle
         if finding.get("finding_key"):
             details["finding_key"] = finding["finding_key"]
+        if finding.get("ctem_priority"):
+            details["ctem_priority"] = finding["ctem_priority"]
+        if finding.get("priority_reason"):
+            details["priority_reason"] = finding["priority_reason"]
 
         events.append(
             {

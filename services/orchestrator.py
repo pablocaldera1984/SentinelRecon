@@ -451,22 +451,40 @@ async def run_active_readonly_scan(
     for raw_finding in (phase_e_sri_res or {}).get("raw_findings") or []:
         all_raw_findings.append(raw_finding)
 
+    # Construir contexto determinista por subdominio para SSVC (WAF/rate-limit/criticidad)
+    asset_context_by_sub: Dict[str, Dict[str, Any]] = {}
+    for asset in previous_assets:
+        a_sub = (asset.get("subdomain") or "").strip().lower().rstrip(".")
+        if a_sub:
+            asset_context_by_sub[a_sub] = dict(asset)
+    for sub, auth_summary in (auth_surface_by_sub or {}).items():
+        if isinstance(auth_summary, dict) and auth_summary.get("status") != "SKIPPED_WILDCARD":
+            ctx = asset_context_by_sub.setdefault(sub, {})
+            ctx["auth_surface"] = auth_summary
+            ctx["waf_cdn_detected"] = bool(auth_summary.get("waf_cdn_detected"))
+            if auth_summary.get("waf_cdn_provider"):
+                ctx["waf_cdn_provider"] = auth_summary.get("waf_cdn_provider")
+            ctx["rate_limit_headers_present"] = bool(auth_summary.get("rate_limit_headers_present"))
+
     enriched_findings_batch: List[Dict[str, Any]] = []
     for raw_finding in all_raw_findings:
+        f_sub = (raw_finding.get("subdomain") or raw_finding.get("target") or "").strip().lower().rstrip(".")
         enriched = build_deterministic_finding(
             raw_finding,
             tenant_ai_enabled=tenant_ai_enabled,
             compliance_profile=tenant_compliance_profile,
+            asset_context=asset_context_by_sub.get(f_sub),
         )
         enriched["domain_id"] = domain_id
         enriched["root_domain"] = fqdn
         enriched_findings_batch.append(enriched)
 
-    for auth_summary in (auth_surface_by_sub or {}).values():
+    for auth_sub, auth_summary in (auth_surface_by_sub or {}).items():
         for enriched in evaluate_auth_surface_findings(
             auth_summary,
             compliance_profile=tenant_compliance_profile,
             tenant_ai_enabled=tenant_ai_enabled,
+            asset_context=asset_context_by_sub.get(auth_sub),
         ):
             enriched["domain_id"] = domain_id
             enriched["root_domain"] = fqdn
@@ -503,6 +521,12 @@ async def run_active_readonly_scan(
                 "title": item["title"],
                 "severity": item["severity"],
                 "category": item["category"],
+                "ctem_priority": item.get("ctem_priority"),
+                "ssvc_decision": item.get("ssvc_decision"),
+                "priority_layer": item.get("priority_layer"),
+                "ssvc_vector": item.get("ssvc_vector"),
+                "priority_reason": item.get("priority_reason"),
+                "threat_intel_context": item.get("threat_intel_context"),
                 "deterministic_summary": item["deterministic_summary"],
                 "remediation_steps": item["remediation_steps"],
                 "compliance_reference": item["compliance_reference"],
