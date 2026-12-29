@@ -733,7 +733,11 @@
                 <h2 class="text-sm font-semibold text-white">Audit Log — Línea de Tiempo Inmutable</h2>
                 <p class="text-xs text-slate-400 mt-0.5">Cambios de infraestructura (Perímetro) y acciones operativas (Portal).</p>
               </div>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <select id="filter-audit-domain"
+                  class="rounded-lg bg-obsidian-950 border border-white/[0.09] px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400/70">
+                  <option value="">Todos los dominios</option>
+                </select>
                 <select id="filter-audit-type"
                   class="rounded-lg bg-obsidian-950 border border-white/[0.09] px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400/70">
                   <option value="">Todos los eventos</option>
@@ -752,6 +756,6 @@
     </div>
   </div>
 
-  <script type="module" src="/portal/static/js/app.js?v=20261228"></script>
+  <script type="module" src="/portal/static/js/app.js?v=20261228b"></script>
 </body>
 </html>

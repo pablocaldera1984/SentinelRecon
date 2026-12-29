@@ -140,20 +140,55 @@ def _finding_risk_sort_key(doc: Dict[str, Any]) -> Tuple[int, int, int, str, str
     )
 
 
-def _matches_domain_filter(doc: Dict[str, Any], domain_filter: str) -> bool:
-    needle = domain_filter.strip().lower().rstrip(".")
+def _normalize_domain_candidate(raw_value: Any) -> str:
+    s = str(raw_value or "").strip().lower()
+    if not s:
+        return ""
+    if "://" in s:
+        s = s.split("://", 1)[1]
+    s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) == 2 and parts[1].isdigit():
+            s = parts[0]
+    return s.rstrip(".")
+
+
+def _value_matches_domain(raw_value: Any, domain_filter: str) -> bool:
+    needle = _normalize_domain_candidate(domain_filter)
     if not needle:
         return True
-    doc_domain_id = str(doc.get("domain_id") or "").strip().lower()
-    doc_root = str(doc.get("root_domain") or "").strip().lower().rstrip(".")
-    doc_sub = str(doc.get("subdomain") or "").strip().lower().rstrip(".")
-    if needle in (doc_domain_id, doc_root, doc_sub):
+    candidate = _normalize_domain_candidate(raw_value)
+    if not candidate:
+        return False
+    slug = needle.replace(".", "_")
+    return candidate == needle or candidate == slug or candidate.endswith(f".{needle}")
+
+
+def _matches_domain_filter(doc: Dict[str, Any], domain_filter: str) -> bool:
+    needle = _normalize_domain_candidate(domain_filter)
+    if not needle:
         return True
-    if doc_domain_id and needle.replace(".", "_") == doc_domain_id:
-        return True
-    if doc_sub and doc_sub.endswith(f".{needle}"):
-        return True
-    return False
+    details = doc.get("details") if isinstance(doc.get("details"), dict) else {}
+    candidates = (
+        doc.get("domain_id"),
+        doc.get("root_domain"),
+        doc.get("domain"),
+        doc.get("fqdn"),
+        doc.get("subdomain"),
+        doc.get("asset"),
+        doc.get("canonical_asset"),
+        doc.get("target"),
+        details.get("domain_id"),
+        details.get("root_domain"),
+        details.get("domain"),
+        details.get("fqdn"),
+        details.get("subdomain"),
+        details.get("asset"),
+        details.get("canonical_asset"),
+        details.get("target"),
+    )
+    return any(_value_matches_domain(val, needle) for val in candidates)
 
 
 @router.get("/summary")
@@ -288,13 +323,19 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
 
 
 @router.get("/assets")
-def list_dashboard_assets(user: UserContext = Depends(get_current_user_context)):
+def list_dashboard_assets(
+    domain: Optional[str] = Query(default=None),
+    user: UserContext = Depends(get_current_user_context),
+):
     db = get_firestore_client()
     assets_col = db.collection("tenants").document(user.tenant_id).collection("assets")
-    items: List[Dict[str, Any]] = [
-        _serialize_doc(snap.id, snap.to_dict() or {}, id_field="asset_id")
-        for snap in assets_col.stream()
-    ]
+    domain_filter = _normalize_domain_candidate(domain) if domain else None
+    items: List[Dict[str, Any]] = []
+    for snap in assets_col.stream():
+        doc = _serialize_doc(snap.id, snap.to_dict() or {}, id_field="asset_id")
+        if domain_filter and not _matches_domain_filter(doc, domain_filter):
+            continue
+        items.append(doc)
     return {
         "tenant_id": user.tenant_id,
         "total": len(items),
@@ -308,6 +349,7 @@ def list_dashboard_findings(
     status: Optional[str] = Query(default=None),
     lifecycle_status: Optional[str] = Query(default=None),
     domain_id: Optional[str] = Query(default=None),
+    domain: Optional[str] = Query(default=None),
     ctem_priority: Optional[str] = Query(default=None),
     user: UserContext = Depends(get_current_user_context),
 ):
@@ -317,7 +359,8 @@ def list_dashboard_findings(
     sev_filter = severity.strip().upper() if severity else None
     status_filter = status.strip().upper() if status else None
     lifecycle_filter = lifecycle_status.strip().upper() if lifecycle_status else None
-    domain_filter = domain_id.strip().lower() if domain_id else None
+    raw_domain = domain or domain_id
+    domain_filter = _normalize_domain_candidate(raw_domain) if raw_domain else None
     priority_filter = ctem_priority.strip().upper() if ctem_priority else None
 
     items: List[Dict[str, Any]] = []
@@ -362,13 +405,18 @@ def list_dashboard_findings(
 @router.get("/audit-logs")
 def list_dashboard_audit_logs(
     limit: int = Query(default=50, ge=1, le=500),
+    domain: Optional[str] = Query(default=None),
+    event_type: Optional[str] = Query(default=None),
     user: UserContext = Depends(get_current_user_context),
 ):
     db = get_firestore_client()
     logs_col = db.collection("tenants").document(user.tenant_id).collection("audit_logs")
+    domain_filter = _normalize_domain_candidate(domain) if domain else None
+    type_filter = event_type.strip().upper() if event_type else None
+    has_filters = bool(domain_filter or type_filter)
 
     snaps = None
-    if hasattr(logs_col, "order_by"):
+    if hasattr(logs_col, "order_by") and not has_filters:
         try:
             query = logs_col.order_by("timestamp", direction=firestore.Query.DESCENDING).limit(limit)
             snaps = list(query.stream())
@@ -380,6 +428,10 @@ def list_dashboard_audit_logs(
             _serialize_doc(snap.id, snap.to_dict() or {}, id_field="log_id")
             for snap in logs_col.stream()
         ]
+        if type_filter:
+            items = [it for it in items if str(it.get("type") or "").strip().upper() == type_filter]
+        if domain_filter:
+            items = [it for it in items if _matches_domain_filter(it, domain_filter)]
         items.sort(key=_timestamp_sort_key, reverse=True)
         items = items[:limit]
     else:

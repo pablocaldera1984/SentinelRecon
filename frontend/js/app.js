@@ -11,9 +11,11 @@ import {
   logoutCurrentUser,
   resolveTotpSignInChallenge,
   subscribeAuthState,
-} from "/portal/static/js/auth.js?v=20261228";
+} from "/portal/static/js/auth.js?v=20261228b";
 import {
   calculatePostureScore,
+  filterAssets,
+  filterAuditLogs,
   filterFindings,
   formatRelativeScanTime,
   getPostureGrade,
@@ -25,7 +27,7 @@ import {
   resolveCtemPriority,
   resolveLifecycleStatus,
   sortFindingsByRisk,
-} from "/portal/static/js/portal_utils.js?v=20261228";
+} from "/portal/static/js/portal_utils.js?v=20261228b";
 
 const STATIC_EGRESS_IP = "136.113.160.136";
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * 56; // r=56 -> ~351.86
@@ -606,7 +608,7 @@ async function loadDomains() {
   }
 
   state.domains = res.data.domains || [];
-  populateFindingDomainFilter();
+  populateDomainFilters();
   renderDomains();
   updateSummaryLastScanLabel();
 }
@@ -752,11 +754,8 @@ function renderDomains() {
 // Vista 3: Hallazgos y Activos
 // =====================================================================
 
-function populateFindingDomainFilter() {
-  const select = document.getElementById("filter-finding-domain");
-  if (!select) return;
-
-  const previousValue = select.value;
+function populateDomainFilters() {
+  const selectIds = ["filter-finding-domain", "filter-audit-domain"];
   const domainMap = new Map();
 
   for (const dom of state.domains || []) {
@@ -767,24 +766,35 @@ function populateFindingDomainFilter() {
     const rootDom = String(finding.root_domain || "").trim().toLowerCase().replace(/\.$/, "");
     if (rootDom) domainMap.set(rootDom, rootDom);
   }
-
-  const sortedDomains = Array.from(domainMap.keys()).sort();
-  select.textContent = "";
-
-  const allOption = document.createElement("option");
-  allOption.value = "";
-  allOption.textContent = "Todos los dominios";
-  select.appendChild(allOption);
-
-  for (const fqdn of sortedDomains) {
-    const opt = document.createElement("option");
-    opt.value = fqdn;
-    opt.textContent = fqdn;
-    select.appendChild(opt);
+  for (const asset of state.assets || []) {
+    const rootDom = String(asset.root_domain || "").trim().toLowerCase().replace(/\.$/, "");
+    if (rootDom) domainMap.set(rootDom, rootDom);
   }
 
-  if (previousValue && domainMap.has(previousValue)) {
-    select.value = previousValue;
+  const sortedDomains = Array.from(domainMap.keys()).sort();
+
+  for (const selectId of selectIds) {
+    const select = document.getElementById(selectId);
+    if (!select) continue;
+
+    const previousValue = select.value;
+    select.textContent = "";
+
+    const allOption = document.createElement("option");
+    allOption.value = "";
+    allOption.textContent = "Todos los dominios";
+    select.appendChild(allOption);
+
+    for (const fqdn of sortedDomains) {
+      const opt = document.createElement("option");
+      opt.value = fqdn;
+      opt.textContent = fqdn;
+      select.appendChild(opt);
+    }
+
+    if (previousValue && domainMap.has(previousValue)) {
+      select.value = previousValue;
+    }
   }
 }
 
@@ -796,14 +806,19 @@ async function loadFindingsAndAssets() {
 
   if (findingsRes.ok && findingsRes.data) {
     state.findings = findingsRes.data.findings || [];
-    populateFindingDomainFilter();
+  }
+  if (assetsRes.ok && assetsRes.data) {
+    state.assets = assetsRes.data.assets || [];
+  }
+
+  populateDomainFilters();
+  if (findingsRes.ok && findingsRes.data) {
     renderFindings();
     if (state.domains.length) {
       renderDomains();
     }
   }
   if (assetsRes.ok && assetsRes.data) {
-    state.assets = assetsRes.data.assets || [];
     renderAssets();
   }
 }
@@ -816,21 +831,25 @@ function renderFindings() {
   const domEl = document.getElementById("filter-finding-domain");
   const prioEl = document.getElementById("filter-finding-priority");
 
+  const selectedDomain = domEl ? domEl.value : "";
   const filtered = filterFindings(state.findings, {
     severity: sevEl ? sevEl.value : "",
-    domain: domEl ? domEl.value : "",
+    domain: selectedDomain,
     priority: prioEl ? prioEl.value : "",
   });
   const orderedFindings = sortFindingsByRisk(filtered);
 
   if (!orderedFindings.length) {
+    const emptyTitle = selectedDomain
+      ? `No hay hallazgos para ${escapeHtml(selectedDomain)} con los filtros seleccionados`
+      : "Sin hallazgos abiertos para los filtros seleccionados";
     container.innerHTML = `
       <div class="p-10 text-center">
         <svg class="w-8 h-8 mx-auto text-emerald-400/70 mb-3" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l8 4v5c0 5.25-3.5 9.74-8 11-4.5-1.26-8-5.75-8-11V7l8-4z" />
           <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4" />
         </svg>
-        <p class="text-sm font-medium text-slate-200">Sin hallazgos abiertos para el filtro actual</p>
+        <p class="text-sm font-medium text-slate-200">${emptyTitle}</p>
         <p class="text-xs text-slate-500 mt-1">Ajusta los filtros o ejecuta un Escaneo Activo (Solo Lectura) sobre un dominio verificado.</p>
       </div>`;
     return;
@@ -917,21 +936,31 @@ function renderAssets() {
   const tbody = document.getElementById("assets-table-body");
   if (!tbody) return;
 
-  if (!state.assets.length) {
+  const domEl = document.getElementById("filter-finding-domain");
+  const selectedDomain = domEl ? domEl.value : "";
+  const visibleAssets = filterAssets(state.assets, { domain: selectedDomain });
+
+  if (!visibleAssets.length) {
+    const emptyTitle = selectedDomain
+      ? `No hay activos para ${escapeHtml(selectedDomain)} con los filtros seleccionados`
+      : "Sin activos descubiertos";
+    const emptySub = selectedDomain
+      ? "Ejecuta un Escaneo Pasivo sobre este dominio o selecciona Todos los dominios."
+      : "Ejecuta un Escaneo Pasivo desde la sección Dominios para poblar tu inventario.";
     tbody.innerHTML = `
       <tr>
         <td colspan="6" class="px-5 py-10 text-center">
           <svg class="w-7 h-7 mx-auto text-slate-600 mb-2" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M12 2L2 7l10 5 10-5-10-5zM2 17l10 5 10-5M2 12l10 5 10-5" />
           </svg>
-          <p class="text-xs font-medium text-slate-300">Sin activos descubiertos</p>
-          <p class="text-[11px] text-slate-500 mt-1">Ejecuta un Escaneo Pasivo desde la sección Dominios para poblar tu inventario.</p>
+          <p class="text-xs font-medium text-slate-300">${emptyTitle}</p>
+          <p class="text-[11px] text-slate-500 mt-1">${emptySub}</p>
         </td>
       </tr>`;
     return;
   }
 
-  tbody.innerHTML = state.assets
+  tbody.innerHTML = visibleAssets
     .map((a) => {
       const sub = escapeHtml(a.subdomain || a.asset_id || "—");
       const dnsBadge = a.dns_active
@@ -991,6 +1020,7 @@ async function loadAuditLogs() {
   if (!res.ok || !res.data) return;
 
   state.auditLogs = res.data.audit_logs || [];
+  populateDomainFilters();
   renderAuditLogs();
   renderSummaryRecentActivity();
   updateSummaryLastScanLabel();
@@ -1182,18 +1212,29 @@ function renderAuditLogs() {
   if (!container) return;
 
   const filterEl = document.getElementById("filter-audit-type");
+  const domainEl = document.getElementById("filter-audit-domain");
   const filterType = filterEl ? filterEl.value : "";
+  const filterDomain = domainEl ? domainEl.value : "";
 
-  const rows = state.auditLogs.filter((item) => !filterType || item.type === filterType);
+  const rows = filterAuditLogs(state.auditLogs, {
+    type: filterType,
+    domain: filterDomain,
+  });
 
   if (!rows.length) {
+    const emptyTitle = filterDomain
+      ? `No hay eventos para ${escapeHtml(filterDomain)} con los filtros seleccionados`
+      : "Sin registros en el historial";
+    const emptySub = filterDomain
+      ? "Cambia el tipo de evento o selecciona Todos los dominios para ver la actividad global del portal."
+      : "Las acciones del portal y diferencias del perímetro quedarán auditadas aquí automáticamente.";
     container.innerHTML = `
       <div class="py-10 text-center">
         <svg class="w-8 h-8 mx-auto text-slate-600 mb-3" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" d="M3 12a9 9 0 109-9 9.75 9.75 0 00-6.74 2.74L3 8M12 7v5l3 2" />
         </svg>
-        <p class="text-sm font-medium text-slate-200">Sin registros en el historial</p>
-        <p class="text-xs text-slate-500 mt-1">Las acciones del portal y diferencias del perímetro quedarán auditadas aquí automáticamente.</p>
+        <p class="text-sm font-medium text-slate-200">${emptyTitle}</p>
+        <p class="text-xs text-slate-500 mt-1">${emptySub}</p>
       </div>`;
     return;
   }
@@ -1308,7 +1349,7 @@ async function refreshActiveTab() {
   } else if (state.activeTab === "findings") {
     await Promise.all([loadFindingsAndAssets(), loadDomains()]);
   } else if (state.activeTab === "audit") {
-    await loadAuditLogs();
+    await Promise.all([loadAuditLogs(), loadDomains()]);
   }
   showToast("Datos actualizados.", "info");
 }
@@ -1616,14 +1657,24 @@ function bindEvents() {
     domainsList.addEventListener("click", handleDomainActionClick);
   }
 
-  // Filters (Findings & Audit Log)
-  for (const id of ["filter-finding-severity", "filter-finding-domain", "filter-finding-priority"]) {
+  // Filters (Findings, Assets & Audit Log)
+  const findingDomainFilter = document.getElementById("filter-finding-domain");
+  if (findingDomainFilter) {
+    findingDomainFilter.addEventListener("change", () => {
+      renderFindings();
+      renderAssets();
+    });
+  }
+
+  for (const id of ["filter-finding-severity", "filter-finding-priority"]) {
     const el = document.getElementById(id);
     if (el) el.addEventListener("change", renderFindings);
   }
 
-  const auditFilter = document.getElementById("filter-audit-type");
-  if (auditFilter) auditFilter.addEventListener("change", renderAuditLogs);
+  for (const id of ["filter-audit-type", "filter-audit-domain"]) {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener("change", renderAuditLogs);
+  }
 }
 
 // =====================================================================

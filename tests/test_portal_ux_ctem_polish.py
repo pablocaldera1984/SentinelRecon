@@ -213,6 +213,59 @@ def test_sort_findings_by_risk_and_filters_in_portal_utils():
     assert result["byCombo"] == ["high_p1"]
 
 
+def test_audit_log_and_assets_domain_filters_in_portal_utils():
+    result = _eval_portal_utils_js(
+        """
+        const assets = [
+          { asset_id: "astralsalud_cl", root_domain: "astralsalud.cl", subdomain: "astralsalud.cl" },
+          { asset_id: "www_astralsalud_cl", root_domain: "astralsalud.cl", subdomain: "www.astralsalud.cl" },
+          { asset_id: "api_sub", subdomain: "api.astralsalud.cl" },
+          { asset_id: "lookalike", root_domain: "miastralsalud.cl", subdomain: "www.miastralsalud.cl" },
+          { asset_id: "other", root_domain: "otra.cl", subdomain: "app.otra.cl" },
+        ];
+        const logs = [
+          { id: "l_root_fqdn", type: "PORTAL_ACTION", action: "DOMAIN_CREATED", details: { fqdn: "astralsalud.cl" } },
+          { id: "l_sub_asset", type: "PERIMETER_DIFF", action: "NEW_SUBDOMAIN", details: { asset: "www.astralsalud.cl" } },
+          { id: "l_target_url", type: "PERIMETER_DIFF", action: "FINDING_CONFIRMED", details: { target: "https://login.astralsalud.cl/signin" } },
+          { id: "l_domain_field", type: "PERIMETER_DIFF", action: "PASSIVE_SCAN_COMPLETED", domain: "astralsalud.cl", details: {} },
+          { id: "l_lookalike", type: "PERIMETER_DIFF", action: "NEW_SUBDOMAIN", details: { subdomain: "www.miastralsalud.cl" } },
+          { id: "l_other", type: "PORTAL_ACTION", action: "DOMAIN_CREATED", details: { fqdn: "otra.cl" } },
+          { id: "l_global", type: "PORTAL_ACTION", action: "USER_MFA_ENROLLED", details: {} },
+        ];
+
+        const out = {
+          assetsAll: U.filterAssets(assets, { domain: "" }).map((a) => a.asset_id),
+          assetsAstral: U.filterAssets(assets, { domain: "astralsalud.cl" }).map((a) => a.asset_id),
+          logsAll: U.filterAuditLogs(logs, { domain: "", type: "" }).map((l) => l.id),
+          logsAstralAllTypes: U.filterAuditLogs(logs, { domain: "astralsalud.cl", type: "" }).map((l) => l.id),
+          logsAstralDiffOnly: U.filterAuditLogs(logs, { domain: "astralsalud.cl", type: "PERIMETER_DIFF" }).map((l) => l.id),
+          logsAstralPortalOnly: U.filterAuditLogs(logs, { domain: "astralsalud.cl", type: "PORTAL_ACTION" }).map((l) => l.id),
+          logsPortalAllDomains: U.filterAuditLogs(logs, { domain: "", type: "PORTAL_ACTION" }).map((l) => l.id),
+        };
+        console.log(JSON.stringify(out));
+        """
+    )
+
+    assert len(result["assetsAll"]) == 5
+    # Incluye raíz y subdominios *.astralsalud.cl, excluye miastralsalud.cl y otra.cl
+    assert result["assetsAstral"] == ["astralsalud_cl", "www_astralsalud_cl", "api_sub"]
+
+    # "Todos los dominios" mantiene eventos globales del portal
+    assert "l_global" in result["logsAll"]
+    assert "l_global" in result["logsPortalAllDomains"]
+
+    # Al elegir astralsalud.cl incluye fqdn, asset, target URL y domain; excluye global, lookalike y otra.cl
+    assert result["logsAstralAllTypes"] == [
+        "l_root_fqdn",
+        "l_sub_asset",
+        "l_target_url",
+        "l_domain_field",
+    ]
+    # Combinación Dominio + Tipo
+    assert result["logsAstralDiffOnly"] == ["l_sub_asset", "l_target_url", "l_domain_field"]
+    assert result["logsAstralPortalOnly"] == ["l_root_fqdn"]
+
+
 # =====================================================================
 # 3. Pluralización Natural y Helpers de Humanización (Frontend JS)
 # =====================================================================
@@ -392,6 +445,44 @@ def test_backend_summary_domains_and_findings_expose_ctem_sorting_and_metadata()
         f_p0 = client.get("/api/v1/dashboard/findings?status=OPEN&ctem_priority=P0", headers=_auth_headers())
         assert [f["finding_id"] for f in f_p0.json()["findings"]] == ["f_crit"]
 
+        # 5. Filtrado por dominio en /assets y /audit-logs (raíz + subdominios, sin eventos globales)
+        fake_db.store["tenants/tenant_ux_demo/assets/www_empresa_cl"] = {
+            "asset_id": "www_empresa_cl",
+            "domain_id": "empresa_cl",
+            "root_domain": "empresa.cl",
+            "subdomain": "www.empresa.cl",
+        }
+        fake_db.store["tenants/tenant_ux_demo/assets/api_nueva_cl"] = {
+            "asset_id": "api_nueva_cl",
+            "domain_id": "nueva_cl",
+            "root_domain": "nueva.cl",
+            "subdomain": "api.nueva.cl",
+        }
+        fake_db.store["tenants/tenant_ux_demo/audit_logs/l_emp"] = {
+            "type": "PERIMETER_DIFF",
+            "action": "NEW_SUBDOMAIN",
+            "details": {"asset": "www.empresa.cl"},
+            "timestamp": ts_latest,
+        }
+        fake_db.store["tenants/tenant_ux_demo/audit_logs/l_global"] = {
+            "type": "PORTAL_ACTION",
+            "action": "SETTINGS_UPDATED",
+            "details": {},
+            "timestamp": ts_older,
+        }
+
+        a_dom = client.get("/api/v1/dashboard/assets?domain=empresa.cl", headers=_auth_headers())
+        assert a_dom.status_code == 200
+        assert [a["asset_id"] for a in a_dom.json()["assets"]] == ["www_empresa_cl"]
+
+        l_dom = client.get("/api/v1/dashboard/audit-logs?domain=empresa.cl", headers=_auth_headers())
+        assert l_dom.status_code == 200
+        assert [l["log_id"] for l in l_dom.json()["audit_logs"]] == ["l_emp"]
+
+        l_all = client.get("/api/v1/dashboard/audit-logs", headers=_auth_headers())
+        assert l_all.status_code == 200
+        assert set(l["log_id"] for l in l_all.json()["audit_logs"]) == {"l_emp", "l_global"}
+
 
 def test_backend_legacy_fallbacks_derive_last_scan_from_audit_logs_and_confirm_legacy_findings():
     """Verifica fallbacks reales para documentos históricos sin last_scan_at, lifecycle_status ni ctem_priority."""
@@ -529,12 +620,20 @@ def test_portal_html_and_js_polish_copy_ctem_controls_and_security_guards():
     assert "Evento ${action} registrado" not in app_js
     assert "humanizeAuditOrigin" in app_js
 
-    # 6. Controles y KPIs CTEM visibles
+    # 6. Controles y KPIs CTEM visibles (incluyendo selector de dominio en Audit Log y cache-busting)
     assert 'id="filter-finding-domain"' in html
     assert 'id="filter-finding-priority"' in html
+    assert 'id="filter-audit-domain"' in html
     assert 'id="summary-last-scan"' in html
     assert 'id="kpi-lifecycle-confirmed"' in html
     assert 'id="kpi-lifecycle-pending"' in html
+    assert "/portal/static/js/app.js?v=20261228b" in html
+    assert "populateDomainFilters" in app_js
+    assert "filterAssets" in app_js
+    assert "filterAuditLogs" in app_js
+    assert "No hay hallazgos para" in app_js
+    assert "No hay activos para" in app_js
+    assert "No hay eventos para" in app_js
     assert "En verificación (1/2)" in app_js
     assert "Confirmado" in app_js
     assert "Último escaneo:" in app_js

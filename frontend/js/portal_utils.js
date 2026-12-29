@@ -164,16 +164,49 @@ export function sortFindingsByRisk(findings) {
 }
 
 /**
- * Filtra hallazgos por severidad, dominio y prioridad CTEM.
+ * Normaliza un candidato de dominio, subdominio o URL para comparación estricta por dominio raíz.
+ */
+function normalizeDomainCandidate(rawValue) {
+  let s = String(rawValue == null ? "" : rawValue).trim().toLowerCase();
+  if (!s) return "";
+  if (s.includes("://")) {
+    s = s.split("://", 2)[1];
+  }
+  s = s.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0];
+  if (s.includes(":")) {
+    const parts = s.split(":");
+    if (parts.length === 2 && /^\d+$/.test(parts[1])) {
+      s = parts[0];
+    }
+  }
+  return s.replace(/\.$/, "");
+}
+
+/**
+ * Evalúa si un valor (FQDN, subdominio, URL o domain_id slug) pertenece al dominio raíz seleccionado.
+ * Incluye coincidencia exacta y subdominios (*.<dominio>), evitando falsos positivos por sufijo parcial.
+ */
+export function matchesDomainFilter(rawValue, domainFilter) {
+  const needle = normalizeDomainCandidate(domainFilter);
+  if (!needle) return true;
+  const candidate = normalizeDomainCandidate(rawValue);
+  if (!candidate) return false;
+  const slug = needle.replace(/\./g, "_");
+  return (
+    candidate === needle ||
+    candidate === slug ||
+    candidate.endsWith(`.${needle}`)
+  );
+}
+
+/**
+ * Filtra hallazgos por severidad, dominio (raíz y subdominios) y prioridad CTEM.
  */
 export function filterFindings(findings, filters = {}) {
   if (!Array.isArray(findings)) return [];
   const sevFilter = String(filters.severity || "").trim().toUpperCase();
   const prioFilter = String(filters.priority || "").trim().toUpperCase();
-  const domainFilter = String(filters.domain || "")
-    .trim()
-    .toLowerCase()
-    .replace(/\.$/, "");
+  const domainFilter = normalizeDomainCandidate(filters.domain || "");
 
   return findings.filter((f) => {
     if (!f || typeof f !== "object") return false;
@@ -188,17 +221,85 @@ export function filterFindings(findings, filters = {}) {
     }
 
     if (domainFilter) {
-      const domId = String(f.domain_id || "").trim().toLowerCase();
-      const rootDom = String(f.root_domain || "").trim().toLowerCase().replace(/\.$/, "");
-      const sub = String(f.subdomain || "").trim().toLowerCase().replace(/\.$/, "");
-      const domSlug = domainFilter.replace(/\./g, "_");
-      const matches =
-        domId === domainFilter ||
-        domId === domSlug ||
-        rootDom === domainFilter ||
-        sub === domainFilter ||
-        (sub && sub.endsWith(`.${domainFilter}`));
-      if (!matches) return false;
+      const candidates = [
+        f.domain_id,
+        f.root_domain,
+        f.domain,
+        f.fqdn,
+        f.subdomain,
+        f.asset,
+        f.canonical_asset,
+        f.target,
+      ];
+      if (!candidates.some((c) => matchesDomainFilter(c, domainFilter))) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
+/**
+ * Filtra el inventario de activos/subdominios por dominio raíz (incluyendo todos sus subdominios).
+ */
+export function filterAssets(assets, filters = {}) {
+  if (!Array.isArray(assets)) return [];
+  const domainFilter = normalizeDomainCandidate(filters.domain || "");
+  if (!domainFilter) return [...assets];
+
+  return assets.filter((a) => {
+    if (!a || typeof a !== "object") return false;
+    const candidates = [
+      a.domain_id,
+      a.root_domain,
+      a.domain,
+      a.fqdn,
+      a.subdomain,
+      a.asset_id,
+      a.asset,
+      a.target,
+    ];
+    return candidates.some((c) => matchesDomainFilter(c, domainFilter));
+  });
+}
+
+/**
+ * Filtra eventos del Audit Log combinando tipo (PERIMETER_DIFF / PORTAL_ACTION) y dominio.
+ * Cuando domain está vacío ("Todos los dominios"), mantiene eventos globales del portal.
+ * Cuando se elige un dominio, filtra únicamente los eventos asociados a ese dominio o sus subdominios.
+ */
+export function filterAuditLogs(logs, filters = {}) {
+  if (!Array.isArray(logs)) return [];
+  const typeFilter = String(filters.type || "").trim();
+  const domainFilter = normalizeDomainCandidate(filters.domain || "");
+
+  return logs.filter((item) => {
+    if (!item || typeof item !== "object") return false;
+    if (typeFilter && item.type !== typeFilter) return false;
+
+    if (domainFilter) {
+      const details = item.details && typeof item.details === "object" ? item.details : {};
+      const candidates = [
+        item.domain_id,
+        item.domain,
+        item.fqdn,
+        item.root_domain,
+        item.subdomain,
+        item.asset,
+        item.target,
+        details.domain_id,
+        details.domain,
+        details.fqdn,
+        details.root_domain,
+        details.subdomain,
+        details.asset,
+        details.canonical_asset,
+        details.target,
+      ];
+      if (!candidates.some((c) => matchesDomainFilter(c, domainFilter))) {
+        return false;
+      }
     }
 
     return true;
