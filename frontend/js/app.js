@@ -1051,7 +1051,7 @@ function classifyAuditLogMeta(log) {
     category = "DIFF";
   }
 
-  let severity = String(details.severity || "").toUpperCase();
+  let severity = String(details.severity || details.max_severity || "").toUpperCase();
   if (!["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"].includes(severity)) {
     if (action === "NEW_HIGH_RISK_FINDING" || action === "FINDING_CONFIRMED" || action === "AUTH_SHIELDING_DEGRADED") {
       severity = "HIGH";
@@ -1151,6 +1151,24 @@ function formatAuditLogSummary(log, meta) {
       rawSummary = `Nuevo hallazgo ${sevAdj} en ${subdomain}: ${label}`;
       break;
     }
+    case "ALERT_EMAIL_SENT": {
+      const alertStatus = String(details.status || "SKIPPED").toUpperCase();
+      const confirmedCount = Number(details.confirmed_findings_count || 0);
+      const changesCount = Number(details.perimeter_changes_count || 0);
+      const maxSev = String(details.max_severity || severity || "MEDIUM").toUpperCase();
+      const statusLabel =
+        alertStatus === "SENT"
+          ? "enviada"
+          : alertStatus === "FAILED"
+          ? "con fallo de entrega"
+          : "omitida";
+      const countText =
+        confirmedCount > 0
+          ? pluralize(confirmedCount, "hallazgo confirmado", "hallazgos confirmados")
+          : pluralize(changesCount, "cambio en el perímetro", "cambios en el perímetro");
+      rawSummary = `Alerta diaria Cero Exposición ${statusLabel} (${countText}, severidad máxima ${maxSev})`;
+      break;
+    }
     default: {
       const persistedMsg = log.summary || log.message || details.summary;
       if (persistedMsg) {
@@ -1198,6 +1216,16 @@ function renderAuditKeyDetails(log, meta) {
   }
   if (details.diff_events_count !== undefined) {
     chips.push({ label: "Cambios", value: String(details.diff_events_count) });
+  }
+  if (meta.action === "ALERT_EMAIL_SENT") {
+    if (details.status) chips.push({ label: "Estado", value: String(details.status) });
+    if (details.channel) chips.push({ label: "Canal", value: String(details.channel) });
+    if (details.confirmed_findings_count !== undefined) {
+      chips.push({ label: "Hallazgos confirmados", value: String(details.confirmed_findings_count) });
+    }
+    if (details.perimeter_changes_count !== undefined) {
+      chips.push({ label: "Cambios de perímetro", value: String(details.perimeter_changes_count) });
+    }
   }
 
   return chips

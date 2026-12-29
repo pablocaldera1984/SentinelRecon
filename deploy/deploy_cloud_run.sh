@@ -40,6 +40,18 @@ if [[ -n "${SENTINEL_WHATSAPP_ENDPOINT:-}" ]]; then
   ENV_VARS="${ENV_VARS}|SENTINEL_WHATSAPP_ENDPOINT=${SENTINEL_WHATSAPP_ENDPOINT}"
 fi
 
+if [[ -n "${RESEND_API_KEY:-}" ]]; then
+  ENV_VARS="${ENV_VARS}|RESEND_API_KEY=${RESEND_API_KEY}"
+fi
+
+if [[ -n "${ALERT_FROM_EMAIL:-}" ]]; then
+  ENV_VARS="${ENV_VARS}|ALERT_FROM_EMAIL=${ALERT_FROM_EMAIL}"
+fi
+
+if [[ -n "${PORTAL_BASE_URL:-}" ]]; then
+  ENV_VARS="${ENV_VARS}|PORTAL_BASE_URL=${PORTAL_BASE_URL}"
+fi
+
 echo "========================================================================"
 echo " Desplegando $SERVICE_NAME en Cloud Run ($PROJECT_ID / $REGION)"
 echo " VPC Direct Egress: network=$VPC_NETWORK subnet=$SUBNET_NAME (all-traffic)"

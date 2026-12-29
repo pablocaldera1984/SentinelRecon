@@ -9,7 +9,12 @@ from core.firebase_client import get_firestore_client
 from core.security import require_internal_api_key
 from services.diff_engine import LIFECYCLE_PENDING
 from services.domain_verification import evaluate_active_scan_gate
-from services.notifier import send_zero_exposure_alert
+from services.notifier import (
+    load_tenant_forbidden_domains,
+    record_alert_email_audit,
+    resolve_tenant_alert_emails,
+    send_zero_exposure_alert,
+)
 from services.orchestrator import (
     reverify_pending_findings,
     run_active_readonly_scan,
@@ -104,10 +109,7 @@ async def run_scheduled_scans():
             continue
 
         tenant_name = str(tenant_data.get("name") or tenant_id)
-        recipients = {
-            "phone": str(tenant_data.get("alert_phone") or tenant_data.get("phone") or "").strip(),
-            "email": str(tenant_data.get("alert_email") or tenant_data.get("email") or "").strip(),
-        }
+        tenant_phone = str(tenant_data.get("alert_phone") or tenant_data.get("phone") or "").strip()
 
         tenant_diff_events: List[Dict[str, Any]] = []
         tenant_high_crit_findings: List[Dict[str, Any]] = []
@@ -145,10 +147,15 @@ async def run_scheduled_scans():
                 )
                 domains_scanned += 1
                 for ev in passive_res.get("diff_events") or []:
-                    if ev.get("event_type") in RELEVANT_DIFF_EVENTS:
-                        tenant_diff_events.append(ev)
                     if ev.get("subdomain"):
                         forbidden_tokens.add(str(ev["subdomain"]))
+                    ev_lifecycle = str(ev.get("lifecycle_status") or "").strip().upper()
+                    if (
+                        ev.get("event_type") in RELEVANT_DIFF_EVENTS
+                        and ev.get("notifiable", True) is not False
+                        and ev_lifecycle != LIFECYCLE_PENDING
+                    ):
+                        tenant_diff_events.append(ev)
             except Exception as exc:
                 errors.append(
                     {
@@ -207,8 +214,16 @@ async def run_scheduled_scans():
 
         tenants_processed += 1
 
-        # 3. Alerta "Cero Exposición" si hubo cambios relevantes o hallazgos CRITICAL/HIGH
-        total_changes = max(len(tenant_diff_events), len(tenant_high_crit_findings))
+        # 3. Alerta "Cero Exposición" consolidada (1 solo correo por corrida si hubo cambios/hallazgos confirmados)
+        confirmed_findings_count = len(tenant_high_crit_findings)
+        if confirmed_findings_count == 0:
+            confirmed_findings_count = sum(
+                1
+                for ev in tenant_diff_events
+                if ev.get("event_type") in ("FINDING_CONFIRMED", "NEW_HIGH_RISK_FINDING")
+            )
+        perimeter_changes_count = len(tenant_diff_events)
+        total_changes = max(confirmed_findings_count, perimeter_changes_count)
         if total_changes > 0:
             all_severities = [
                 str(ev.get("severity") or "MEDIUM") for ev in tenant_diff_events
@@ -217,6 +232,20 @@ async def run_scheduled_scans():
             ]
             highest_severity = _pick_highest_severity(all_severities)
 
+            resolved_emails = resolve_tenant_alert_emails(
+                db=db,
+                tenant_id=tenant_id,
+                tenant_data=tenant_data,
+            )
+            recipients = {
+                "phone": tenant_phone,
+                "email": resolved_emails[0] if resolved_emails else "",
+                "emails": resolved_emails,
+            }
+            forbidden_domains = sorted(
+                set(load_tenant_forbidden_domains(db=db, tenant_id=tenant_id)) | forbidden_tokens
+            )
+
             try:
                 alert_res = await send_zero_exposure_alert(
                     tenant_name=tenant_name,
@@ -224,6 +253,15 @@ async def run_scheduled_scans():
                     changes_count=total_changes,
                     recipients=recipients,
                     forbidden_tokens=sorted(forbidden_tokens),
+                    forbidden_domains=forbidden_domains,
+                    confirmed_findings_count=confirmed_findings_count,
+                    perimeter_changes_count=perimeter_changes_count,
+                )
+                record_alert_email_audit(
+                    db=db,
+                    tenant_id=tenant_id,
+                    alert_result=alert_res,
+                    actor="cloud-scheduler",
                 )
                 if alert_res.get("dispatched"):
                     alerts_sent += 1

@@ -61,7 +61,12 @@ from services.diff_engine import (
     reconcile_findings_lifecycle,
 )
 from services.domain_verification import evaluate_active_scan_gate
-from services.notifier import send_zero_exposure_alert
+from services.notifier import (
+    load_tenant_forbidden_domains,
+    record_alert_email_audit,
+    resolve_tenant_alert_emails,
+    send_zero_exposure_alert,
+)
 
 PASSIVE_FINDING_CODES = frozenset(
     {
@@ -1156,10 +1161,7 @@ async def reverify_pending_findings(
         tenant_name = str(t_data.get("name") or tid)
         tenant_ai_enabled = is_ai_allowed(db, tid)
         tenant_compliance_profile = get_tenant_compliance_profile(db, tid)
-        recipients = {
-            "phone": str(t_data.get("alert_phone") or t_data.get("phone") or "").strip(),
-            "email": str(t_data.get("alert_email") or t_data.get("email") or "").strip(),
-        }
+        tenant_phone = str(t_data.get("alert_phone") or t_data.get("phone") or "").strip()
 
         # Cargar dominios y activos del tenant para validación DNS TXT y pool de contexto
         domains_by_id: Dict[str, Dict[str, Any]] = {}
@@ -1299,10 +1301,25 @@ async def reverify_pending_findings(
             elif transition["outcome"] == LIFECYCLE_DISCARDED_TRANSIENT:
                 discarded += 1
 
-        # Notificación "Cero Exposición" únicamente para hallazgos promovidos a CONFIRMED
+        # Notificación "Cero Exposición" consolidada (1 por corrida) para hallazgos promovidos a CONFIRMED
         if notify and confirmed_for_tenant:
             highest_sev = _pick_highest_severity(
                 [str(item.get("severity") or "HIGH") for item in confirmed_for_tenant]
+            )
+            resolved_emails = resolve_tenant_alert_emails(
+                db=db,
+                tenant_id=tid,
+                tenant_data=t_data,
+            )
+            recipients = {
+                "phone": tenant_phone,
+                "email": resolved_emails[0] if resolved_emails else "",
+                "emails": resolved_emails,
+            }
+            forbidden_domains = sorted(
+                set(load_tenant_forbidden_domains(db=db, tenant_id=tid))
+                | tenant_root_domains_set
+                | forbidden_tokens
             )
             try:
                 alert_res = await send_zero_exposure_alert(
@@ -1311,6 +1328,15 @@ async def reverify_pending_findings(
                     changes_count=len(confirmed_for_tenant),
                     recipients=recipients,
                     forbidden_tokens=sorted(forbidden_tokens),
+                    forbidden_domains=forbidden_domains,
+                    confirmed_findings_count=len(confirmed_for_tenant),
+                    perimeter_changes_count=len(confirmed_for_tenant),
+                )
+                record_alert_email_audit(
+                    db=db,
+                    tenant_id=tid,
+                    alert_result=alert_res,
+                    actor=actor,
                 )
                 if alert_res.get("dispatched"):
                     alerts_sent += 1

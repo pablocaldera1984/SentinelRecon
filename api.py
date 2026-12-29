@@ -134,13 +134,29 @@ def serve_portal():
 @app.get("/api/v1/me", response_model=MeResponse)
 def get_me(user: UserContext = Depends(get_current_user_context)):
     db = get_firestore_client()
-    tenant_snapshot = db.collection("tenants").document(user.tenant_id).get()
+    tenant_ref = db.collection("tenants").document(user.tenant_id)
+    tenant_snapshot = tenant_ref.get()
     ai_enabled = False
     compliance_profile = DEFAULT_COMPLIANCE_PROFILE
     if tenant_snapshot.exists:
         tenant_data = tenant_snapshot.to_dict() or {}
         ai_enabled = bool(tenant_data.get("ai_enabled", False))
         compliance_profile = normalize_compliance_profile(tenant_data.get("compliance_profile"))
+
+        # Auto-sincronizar alert_email con la cuenta autenticada si el tenant aún no tiene correo configurado
+        existing_alert_email = str(tenant_data.get("alert_email") or "").strip()
+        user_email = str(user.email or "").strip().lower()
+        effective_role = str(user.tenant_role or user.role or "").strip().lower()
+        if (
+            not existing_alert_email
+            and user_email
+            and "@" in user_email
+            and effective_role in ("admin", "owner", "superadmin")
+        ):
+            try:
+                tenant_ref.set({"alert_email": user_email}, merge=True)
+            except Exception:
+                pass
 
     return MeResponse(
         **user.model_dump(),
