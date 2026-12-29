@@ -349,15 +349,11 @@
 
       <!-- Bottom Trust & Session Block -->
       <div class="p-3 border-t border-white/[0.06] space-y-3 bg-obsidian-950/50">
-        <!-- Trust Indicators -->
-        <div class="rounded-lg bg-obsidian-800/80 border border-white/[0.06] px-2.5 py-2 space-y-1.5">
+        <!-- Trust Indicator -->
+        <div class="rounded-lg bg-obsidian-800/80 border border-white/[0.06] px-2.5 py-2">
           <div class="flex items-center gap-2 text-[11px] text-emerald-300 font-medium">
             <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
             <span class="truncate">2FA TOTP Activo</span>
-          </div>
-          <div id="nav-ai-badge" class="flex items-center gap-2 text-[11px] text-cyan-300 font-medium">
-            <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0"></span>
-            <span class="truncate">Modo 100% Determinista / Cero IA</span>
           </div>
         </div>
 
@@ -420,18 +416,22 @@
 
         <!-- TAB 1: RESUMEN -->
         <section id="tab-summary" class="tab-panel space-y-5">
-          <!-- Subtle Zero-AI Strip -->
-          <div id="summary-zero-ai-banner" class="surface-card rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-center gap-2.5 text-xs">
+          <!-- Subtle Zero-AI & Last Scan Strip -->
+          <div class="surface-card rounded-xl px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+            <div id="summary-zero-ai-banner" class="flex flex-wrap items-center gap-2.5 text-xs">
               <span class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 font-medium text-[11px]">
                 <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
                 Motor 100% Determinista (Cero IA)
               </span>
               <span class="text-slate-400">Evaluación basada en reglas verificables. Ningún dato de tu perímetro se envía a LLMs externos.</span>
             </div>
-            <button id="btn-refresh-summary" type="button" class="text-[11px] font-medium text-slate-400 hover:text-white transition">
-              Sincronizar KPIs
-            </button>
+            <div id="summary-last-scan-wrapper" class="inline-flex items-center gap-1.5 text-[11px] text-slate-400 font-mono tabular-nums ml-auto">
+              <svg class="w-3.5 h-3.5 text-cyan-400/80 shrink-0" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
+                <circle cx="12" cy="12" r="9" />
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 7v5l3 2" />
+              </svg>
+              <span id="summary-last-scan">Último escaneo: Sin escaneos</span>
+            </div>
           </div>
 
           <!-- Top Row: 4 Compact KPI Cards -->
@@ -479,6 +479,11 @@
                 <span class="text-rose-300">CRIT <span id="kpi-sev-critical">0</span></span>
                 <span class="text-slate-600">•</span>
                 <span class="text-amber-300">HIGH <span id="kpi-sev-high">0</span></span>
+              </div>
+              <div id="kpi-lifecycle-breakdown" class="mt-2 pt-2 border-t border-white/[0.05] flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
+                <span id="kpi-lifecycle-confirmed" class="text-emerald-300/90">0 confirmados</span>
+                <span class="text-slate-600">·</span>
+                <span id="kpi-lifecycle-pending" class="text-amber-300/90">0 en verificación (2-de-2)</span>
               </div>
             </div>
 
@@ -537,7 +542,10 @@
               <div class="pt-4 border-t border-white/[0.06] space-y-3">
                 <div class="flex items-center justify-between text-[11px]">
                   <span class="text-slate-400 font-medium">Distribución por severidad</span>
-                  <span id="severity-total-label" class="font-mono tabular-nums text-slate-400">0 abiertos</span>
+                  <span id="severity-total-label" class="font-mono tabular-nums text-slate-400">0 hallazgos abiertos</span>
+                </div>
+                <div id="posture-lifecycle-summary" class="text-[11px] text-slate-400 tabular-nums">
+                  0 confirmados · 0 en verificación (2-de-2)
                 </div>
                 <div id="severity-distribution-bar" class="h-2 w-full rounded-full bg-white/[0.05] overflow-hidden flex gap-0.5">
                   <div class="h-full w-full bg-emerald-500/40 rounded-full"></div>
@@ -628,12 +636,12 @@
               <div>
                 <h2 class="text-sm font-semibold text-white">Registrar Dominio Raíz</h2>
                 <p class="text-xs text-slate-400 mt-0.5">
-                  Ingresa un FQDN sin protocolos ni rutas (ej. <code class="font-mono text-slate-300">ejemplo.cl</code>). El escaneo activo se habilita tras validar propiedad DNS TXT.
+                  Ingresa tu dominio (ej. empresa.cl). El escaneo pasivo es inmediato; el activo se habilita tras verificación.
                 </p>
               </div>
             </div>
             <form id="add-domain-form" class="flex flex-col sm:flex-row gap-2.5">
-              <input id="input-domain-fqdn" type="text" required placeholder="ejemplo.cl"
+              <input id="input-domain-fqdn" type="text" required placeholder="empresa.cl"
                 class="flex-1 rounded-lg bg-obsidian-950 border border-white/[0.09] px-3.5 py-2 text-sm font-mono text-white placeholder-slate-500 focus:outline-none focus:border-cyan-400/70 focus:ring-1 focus:ring-cyan-400/30 transition" />
               <button id="btn-add-domain" type="submit"
                 class="px-4 py-2 rounded-lg bg-slate-100 hover:bg-white text-obsidian-950 font-semibold text-xs transition whitespace-nowrap disabled:opacity-50">
@@ -645,9 +653,6 @@
           <div class="surface-card rounded-xl overflow-hidden">
             <div class="px-5 py-3.5 border-b border-white/[0.06] flex items-center justify-between">
               <h3 class="text-sm font-semibold text-white">Dominios del Tenant</h3>
-              <button id="btn-refresh-domains" type="button" class="text-xs text-slate-400 hover:text-white transition">
-                Refrescar
-              </button>
             </div>
             <div id="domains-list-container" class="divide-y divide-white/[0.06]">
               <div class="p-6 text-xs text-slate-400">Cargando dominios...</div>
@@ -662,9 +667,21 @@
             <div class="px-5 py-4 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 class="text-sm font-semibold text-white">Hallazgos de Seguridad</h2>
-                <p class="text-xs text-slate-400 mt-0.5">Detecciones deterministas con prioridad en Dangling IP, Takeover, SSL/TLS, DNS y Puertos Críticos.</p>
+                <p class="text-xs text-slate-400 mt-0.5">Detecciones deterministas ordenadas por prioridad CTEM (P0–P3) y severidad.</p>
               </div>
-              <div class="flex items-center gap-2">
+              <div class="flex flex-wrap items-center gap-2">
+                <select id="filter-finding-domain"
+                  class="rounded-lg bg-obsidian-950 border border-white/[0.09] px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400/70">
+                  <option value="">Todos los dominios</option>
+                </select>
+                <select id="filter-finding-priority"
+                  class="rounded-lg bg-obsidian-950 border border-white/[0.09] px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400/70">
+                  <option value="">Todas las prioridades</option>
+                  <option value="P0">P0 · Inmediata</option>
+                  <option value="P1">P1 · Alta</option>
+                  <option value="P2">P2 · Programada</option>
+                  <option value="P3">P3 · Diferida</option>
+                </select>
                 <select id="filter-finding-severity"
                   class="rounded-lg bg-obsidian-950 border border-white/[0.09] px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400/70">
                   <option value="">Todas las severidades</option>
@@ -673,10 +690,6 @@
                   <option value="MEDIUM">MEDIUM</option>
                   <option value="LOW">LOW</option>
                 </select>
-                <button id="btn-refresh-findings" type="button"
-                  class="px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-slate-200 transition">
-                  Refrescar
-                </button>
               </div>
             </div>
             <div id="findings-container" class="divide-y divide-white/[0.06]">
@@ -718,19 +731,15 @@
             <div class="px-5 py-4 border-b border-white/[0.06] flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 class="text-sm font-semibold text-white">Audit Log — Línea de Tiempo Inmutable</h2>
-                <p class="text-xs text-slate-400 mt-0.5">Cambios de infraestructura (<code class="font-mono text-slate-300">PERIMETER_DIFF</code>) y acciones operativas (<code class="font-mono text-slate-300">PORTAL_ACTION</code>).</p>
+                <p class="text-xs text-slate-400 mt-0.5">Cambios de infraestructura (Perímetro) y acciones operativas (Portal).</p>
               </div>
               <div class="flex items-center gap-2">
                 <select id="filter-audit-type"
                   class="rounded-lg bg-obsidian-950 border border-white/[0.09] px-3 py-1.5 text-xs text-slate-200 focus:outline-none focus:border-cyan-400/70">
                   <option value="">Todos los eventos</option>
-                  <option value="PERIMETER_DIFF">PERIMETER_DIFF (Infraestructura)</option>
-                  <option value="PORTAL_ACTION">PORTAL_ACTION (Usuarios)</option>
+                  <option value="PERIMETER_DIFF">Perímetro (Infraestructura)</option>
+                  <option value="PORTAL_ACTION">Portal (Acciones de usuarios)</option>
                 </select>
-                <button id="btn-refresh-audit" type="button"
-                  class="px-3 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-xs text-slate-200 transition">
-                  Refrescar
-                </button>
               </div>
             </div>
             <div id="audit-timeline-container" class="p-5 space-y-3">

@@ -12,6 +12,19 @@ import {
   resolveTotpSignInChallenge,
   subscribeAuthState,
 } from "/portal/static/js/auth.js";
+import {
+  calculatePostureScore,
+  filterFindings,
+  formatRelativeScanTime,
+  getPostureGrade,
+  humanizeAuditCategory,
+  humanizeAuditOrigin,
+  humanizeSeverityAdjective,
+  pluralize,
+  resolveCtemPriority,
+  resolveLifecycleStatus,
+  sortFindingsByRisk,
+} from "/portal/static/js/portal_utils.js";
 
 const STATIC_EGRESS_IP = "136.113.160.136";
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * 56; // r=56 -> ~351.86
@@ -40,6 +53,7 @@ const state = {
   activeTab: "summary",
   pendingResolver: null,
   pendingTotpSecret: null,
+  lastScanAt: null,
   domains: [],
   findings: [],
   assets: [],
@@ -149,6 +163,7 @@ function clearMemoryState() {
   state.me = null;
   state.pendingResolver = null;
   state.pendingTotpSecret = null;
+  state.lastScanAt = null;
   state.domains = [];
   state.findings = [];
   state.assets = [];
@@ -292,7 +307,6 @@ function renderPortalHeader() {
   const emailEl = document.getElementById("nav-user-email");
   const roleEl = document.getElementById("nav-user-role");
   const avatarEl = document.getElementById("nav-user-avatar");
-  const aiBadge = document.getElementById("nav-ai-badge");
   const zeroAiBanner = document.getElementById("summary-zero-ai-banner");
 
   const displayEmail = me.email || me.uid || "usuario";
@@ -301,22 +315,8 @@ function renderPortalHeader() {
   if (roleEl) roleEl.textContent = me.tenant_role || me.role || "viewer";
   if (avatarEl) avatarEl.textContent = displayEmail.charAt(0).toUpperCase();
 
-  if (me.ai_enabled === false) {
-    if (aiBadge) {
-      aiBadge.className = "flex items-center gap-2 text-[11px] text-cyan-300 font-medium";
-      aiBadge.innerHTML =
-        `<span class="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0"></span>` +
-        `<span class="truncate">Modo 100% Determinista / Cero IA</span>`;
-    }
-    if (zeroAiBanner) zeroAiBanner.classList.remove("hidden");
-  } else {
-    if (aiBadge) {
-      aiBadge.className = "flex items-center gap-2 text-[11px] text-amber-300 font-medium";
-      aiBadge.innerHTML =
-        `<span class="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>` +
-        `<span class="truncate">IA Cognitiva Habilitada</span>`;
-    }
-    if (zeroAiBanner) zeroAiBanner.classList.add("hidden");
+  if (zeroAiBanner) {
+    zeroAiBanner.classList.toggle("hidden", me.ai_enabled !== false);
   }
 }
 
@@ -326,32 +326,8 @@ function renderPortalHeader() {
 
 function renderPostureGauge(crit, high, med, low) {
   const totalOpen = crit + high + med + low;
-  const penalty = crit * 25 + high * 12 + med * 5 + low * 2;
-  const score = Math.max(0, Math.min(100, 100 - penalty));
-
-  let strokeColor = "#10B981";
-  let gradeLabel = "Óptima";
-  let pillClass = "bg-emerald-500/10 border-emerald-500/25 text-emerald-300";
-  let caption = "Sin hallazgos abiertos detectados en el perímetro.";
-
-  if (score < 55) {
-    strokeColor = "#F43F5E";
-    gradeLabel = "Riesgo Alto";
-    pillClass = "bg-rose-500/10 border-rose-500/25 text-rose-300";
-    caption = "Existen hallazgos críticos o altos que requieren remediación prioritaria.";
-  } else if (score < 75) {
-    strokeColor = "#F59E0B";
-    gradeLabel = "Atención";
-    pillClass = "bg-amber-500/10 border-amber-500/25 text-amber-300";
-    caption = "Postura intermedia: revisa hallazgos abiertos y endurece controles perimetrales.";
-  } else if (score < 90) {
-    strokeColor = "#38BDF8";
-    gradeLabel = "Saludable";
-    pillClass = "bg-sky-500/10 border-sky-500/25 text-sky-300";
-    caption = "Exposición acotada con oportunidades menores de endurecimiento.";
-  } else if (totalOpen > 0) {
-    caption = "Postura sólida con únicamente observaciones menores abiertas.";
-  }
+  const score = calculatePostureScore(crit, high, med, low);
+  const { strokeColor, gradeLabel, pillClass, caption } = getPostureGrade(score, totalOpen);
 
   const arcEl = document.getElementById("posture-gauge-arc");
   if (arcEl) {
@@ -374,7 +350,9 @@ function renderPostureGauge(crit, high, med, low) {
   if (capEl) capEl.textContent = caption;
 
   const totalLabel = document.getElementById("severity-total-label");
-  if (totalLabel) totalLabel.textContent = `${totalOpen} abiertos`;
+  if (totalLabel) {
+    totalLabel.textContent = pluralize(totalOpen, "hallazgo abierto", "hallazgos abiertos");
+  }
 
   const setDist = (id, val) => {
     const el = document.getElementById(id);
@@ -451,6 +429,45 @@ function renderSummaryRecentActivity() {
     .join("");
 }
 
+function resolveLatestScanTimestamp(preferredTimestamp = null) {
+  const candidates = [];
+  if (preferredTimestamp) candidates.push(preferredTimestamp);
+  for (const dom of state.domains || []) {
+    if (dom.last_scan_at) candidates.push(dom.last_scan_at);
+    if (dom.last_active_scan_at) candidates.push(dom.last_active_scan_at);
+    if (dom.last_passive_scan_at) candidates.push(dom.last_passive_scan_at);
+  }
+  for (const log of state.auditLogs || []) {
+    const act = String(log.action || "").toUpperCase();
+    if (
+      (act === "PASSIVE_SCAN_COMPLETED" || act === "ACTIVE_READONLY_SCAN_COMPLETED") &&
+      log.timestamp
+    ) {
+      candidates.push(log.timestamp);
+    }
+  }
+  let latestTs = null;
+  let latestMs = -Infinity;
+  for (const raw of candidates) {
+    const ms = new Date(raw).getTime();
+    if (!Number.isNaN(ms) && ms > latestMs) {
+      latestMs = ms;
+      latestTs = raw;
+    }
+  }
+  return latestTs;
+}
+
+function updateSummaryLastScanLabel() {
+  const lastScanEl = document.getElementById("summary-last-scan");
+  if (!lastScanEl) return;
+  const latestTs = resolveLatestScanTimestamp(state.lastScanAt);
+  lastScanEl.textContent = `Último escaneo: ${formatRelativeScanTime(latestTs)}`;
+  if (latestTs) {
+    lastScanEl.setAttribute("title", formatIsoDate(latestTs));
+  }
+}
+
 async function loadSummary() {
   const res = await apiFetch("/api/v1/dashboard/summary");
   if (!res.ok || !res.data) return;
@@ -459,6 +476,9 @@ async function loadSummary() {
   const dom = data.domains || {};
   const assets = data.assets || {};
   const sev = data.open_findings_by_severity || {};
+  const openLife = data.open_findings_by_lifecycle || data.findings_by_lifecycle || {};
+
+  state.lastScanAt = data.last_scan_at || state.lastScanAt;
 
   const setText = (id, val) => {
     const el = document.getElementById(id);
@@ -471,6 +491,8 @@ async function loadSummary() {
   const high = Number(sev.HIGH || 0);
   const med = Number(sev.MEDIUM || 0);
   const low = Number(sev.LOW || 0);
+  const confirmedCount = Number(openLife.CONFIRMED || 0);
+  const pendingCount = Number(openLife.PENDING_CONFIRMATION || 0);
 
   setText("kpi-domains-total", dom.total || 0);
   setText("kpi-domains-verified", dom.verified || 0);
@@ -483,6 +505,15 @@ async function loadSummary() {
   setText("kpi-findings-crit-high", crit + high);
   setText("kpi-sev-critical", crit);
   setText("kpi-sev-high", high);
+  setText("kpi-lifecycle-confirmed", pluralize(confirmedCount, "confirmado", "confirmados"));
+  setText("kpi-lifecycle-pending", `${pendingCount} en verificación (2-de-2)`);
+
+  const postureLifeEl = document.getElementById("posture-lifecycle-summary");
+  if (postureLifeEl) {
+    postureLifeEl.textContent =
+      `${pluralize(confirmedCount, "confirmado", "confirmados")} · ` +
+      `${pendingCount} en verificación (2-de-2)`;
+  }
 
   setText("kpi-findings-med-low", med + low);
   setText("kpi-sev-medium", med);
@@ -495,12 +526,56 @@ async function loadSummary() {
     navBadge.classList.toggle("hidden", urgent === 0);
   }
 
+  updateSummaryLastScanLabel();
   renderPostureGauge(crit, high, med, low);
 }
 
 // =====================================================================
 // Vista 2: Dominios (Autoservicio DNS TXT + Escaneos)
 // =====================================================================
+
+function resolveDomainLastScan(dom) {
+  const candidates = [dom.last_scan_at, dom.last_active_scan_at, dom.last_passive_scan_at].filter(Boolean);
+  const fqdn = String(dom.fqdn || "").trim().toLowerCase();
+  const domId = String(dom.domain_id || "").trim();
+  for (const log of state.auditLogs || []) {
+    const act = String(log.action || "").toUpperCase();
+    if (act !== "PASSIVE_SCAN_COMPLETED" && act !== "ACTIVE_READONLY_SCAN_COMPLETED") continue;
+    const d = log && typeof log.details === "object" && log.details ? log.details : {};
+    if ((d.domain_id && d.domain_id === domId) || (d.fqdn && String(d.fqdn).toLowerCase() === fqdn)) {
+      if (log.timestamp) candidates.push(log.timestamp);
+    }
+  }
+  let latestTs = null;
+  let latestMs = -Infinity;
+  for (const raw of candidates) {
+    const ms = new Date(raw).getTime();
+    if (!Number.isNaN(ms) && ms > latestMs) {
+      latestMs = ms;
+      latestTs = raw;
+    }
+  }
+  return latestTs;
+}
+
+function resolveDomainOpenFindingsCount(dom) {
+  if (typeof dom.open_findings_count === "number") {
+    return dom.open_findings_count;
+  }
+  const fqdn = String(dom.fqdn || "").trim().toLowerCase().replace(/\.$/, "");
+  const domId = String(dom.domain_id || "").trim().toLowerCase();
+  return (state.findings || []).filter((f) => {
+    if (String(f.status || "OPEN").toUpperCase() !== "OPEN") return false;
+    const fDomId = String(f.domain_id || "").trim().toLowerCase();
+    const fRoot = String(f.root_domain || "").trim().toLowerCase().replace(/\.$/, "");
+    const fSub = String(f.subdomain || "").trim().toLowerCase().replace(/\.$/, "");
+    return (
+      (fDomId && fDomId === domId) ||
+      (fRoot && fRoot === fqdn) ||
+      (fqdn && (fSub === fqdn || fSub.endsWith(`.${fqdn}`)))
+    );
+  }).length;
+}
 
 async function loadDomains() {
   const container = document.getElementById("domains-list-container");
@@ -511,7 +586,9 @@ async function loadDomains() {
   }
 
   state.domains = res.data.domains || [];
+  populateFindingDomainFilter();
   renderDomains();
+  updateSummaryLastScanLabel();
 }
 
 export function buildItVerificationInstructions(fqdn, token) {
@@ -605,12 +682,33 @@ function renderDomains() {
             Escaneo Activo (Solo Lectura)
           </button>`;
 
+      const lastScanTs = resolveDomainLastScan(dom);
+      const lastScanLabel = formatRelativeScanTime(lastScanTs);
+      const openFindingsCount = resolveDomainOpenFindingsCount(dom);
+      const findingsCountText = pluralize(openFindingsCount, "hallazgo", "hallazgos");
+      const findingsPillClass =
+        openFindingsCount > 0
+          ? "bg-amber-500/10 border-amber-500/25 text-amber-300"
+          : "bg-white/[0.03] border-white/[0.08] text-slate-400";
+
       return `
         <div class="p-5 hover:bg-white/[0.015] transition">
           <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class="flex items-center gap-3">
-              <span class="text-sm font-semibold font-mono text-white">${safeFqdn}</span>
-              ${statusBadge}
+            <div class="space-y-1.5 min-w-0">
+              <div class="flex flex-wrap items-center gap-2.5">
+                <span class="text-sm font-semibold font-mono text-white">${safeFqdn}</span>
+                ${statusBadge}
+              </div>
+              <div class="flex flex-wrap items-center gap-2 text-[11px] tabular-nums text-slate-400">
+                <span class="inline-flex items-center gap-1" title="${lastScanTs ? escapeHtml(formatIsoDate(lastScanTs)) : "Sin escaneos registrados"}">
+                  <span class="text-slate-500">Último escaneo:</span>
+                  <span class="font-mono text-slate-300">${escapeHtml(lastScanLabel)}</span>
+                </span>
+                <span class="text-slate-600">·</span>
+                <span class="inline-flex items-center px-2 py-0.5 rounded-md border font-mono text-[10px] font-medium ${findingsPillClass}">
+                  ${escapeHtml(findingsCountText)}
+                </span>
+              </div>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <button type="button" data-action="scan-passive" data-domain-id="${safeId}"
@@ -634,18 +732,55 @@ function renderDomains() {
 // Vista 3: Hallazgos y Activos
 // =====================================================================
 
-async function loadFindingsAndAssets() {
-  const sevSelect = document.getElementById("filter-finding-severity");
-  const sevQuery = sevSelect && sevSelect.value ? `?severity=${encodeURIComponent(sevSelect.value)}` : "";
+function populateFindingDomainFilter() {
+  const select = document.getElementById("filter-finding-domain");
+  if (!select) return;
 
+  const previousValue = select.value;
+  const domainMap = new Map();
+
+  for (const dom of state.domains || []) {
+    const fqdn = String(dom.fqdn || "").trim().toLowerCase().replace(/\.$/, "");
+    if (fqdn) domainMap.set(fqdn, fqdn);
+  }
+  for (const finding of state.findings || []) {
+    const rootDom = String(finding.root_domain || "").trim().toLowerCase().replace(/\.$/, "");
+    if (rootDom) domainMap.set(rootDom, rootDom);
+  }
+
+  const sortedDomains = Array.from(domainMap.keys()).sort();
+  select.textContent = "";
+
+  const allOption = document.createElement("option");
+  allOption.value = "";
+  allOption.textContent = "Todos los dominios";
+  select.appendChild(allOption);
+
+  for (const fqdn of sortedDomains) {
+    const opt = document.createElement("option");
+    opt.value = fqdn;
+    opt.textContent = fqdn;
+    select.appendChild(opt);
+  }
+
+  if (previousValue && domainMap.has(previousValue)) {
+    select.value = previousValue;
+  }
+}
+
+async function loadFindingsAndAssets() {
   const [findingsRes, assetsRes] = await Promise.all([
-    apiFetch(`/api/v1/dashboard/findings${sevQuery}`),
+    apiFetch("/api/v1/dashboard/findings"),
     apiFetch("/api/v1/dashboard/assets"),
   ]);
 
   if (findingsRes.ok && findingsRes.data) {
     state.findings = findingsRes.data.findings || [];
+    populateFindingDomainFilter();
     renderFindings();
+    if (state.domains.length) {
+      renderDomains();
+    }
   }
   if (assetsRes.ok && assetsRes.data) {
     state.assets = assetsRes.data.assets || [];
@@ -657,7 +792,18 @@ function renderFindings() {
   const container = document.getElementById("findings-container");
   if (!container) return;
 
-  if (!state.findings.length) {
+  const sevEl = document.getElementById("filter-finding-severity");
+  const domEl = document.getElementById("filter-finding-domain");
+  const prioEl = document.getElementById("filter-finding-priority");
+
+  const filtered = filterFindings(state.findings, {
+    severity: sevEl ? sevEl.value : "",
+    domain: domEl ? domEl.value : "",
+    priority: prioEl ? prioEl.value : "",
+  });
+  const orderedFindings = sortFindingsByRisk(filtered);
+
+  if (!orderedFindings.length) {
     container.innerHTML = `
       <div class="p-10 text-center">
         <svg class="w-8 h-8 mx-auto text-emerald-400/70 mb-3" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
@@ -665,7 +811,7 @@ function renderFindings() {
           <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4" />
         </svg>
         <p class="text-sm font-medium text-slate-200">Sin hallazgos abiertos para el filtro actual</p>
-        <p class="text-xs text-slate-500 mt-1">Ejecuta un Escaneo Activo (Solo Lectura) sobre un dominio verificado para evaluar riesgos perimetrales.</p>
+        <p class="text-xs text-slate-500 mt-1">Ajusta los filtros o ejecuta un Escaneo Activo (Solo Lectura) sobre un dominio verificado.</p>
       </div>`;
     return;
   }
@@ -675,11 +821,23 @@ function renderFindings() {
     HIGH: "bg-amber-500/10 border-amber-500/25 text-amber-300",
     MEDIUM: "bg-sky-500/10 border-sky-500/25 text-sky-300",
     LOW: "bg-white/[0.04] border-white/[0.1] text-slate-300",
+    INFO: "bg-white/[0.04] border-white/[0.08] text-slate-400",
   };
 
-  container.innerHTML = state.findings
+  const priorityStyles = {
+    P0: "bg-rose-500/20 border-rose-500/40 text-rose-200",
+    P1: "bg-amber-500/15 border-amber-500/35 text-amber-200",
+    P2: "bg-sky-500/15 border-sky-500/30 text-sky-200",
+    P3: "bg-white/[0.05] border-white/[0.12] text-slate-300",
+  };
+
+  container.innerHTML = orderedFindings
     .map((f) => {
-      const sev = escapeHtml(String(f.severity || "MEDIUM").toUpperCase());
+      const sevRaw = String(f.severity || "MEDIUM").toUpperCase();
+      const sev = escapeHtml(sevRaw);
+      const priorityRaw = resolveCtemPriority(f);
+      const priority = escapeHtml(priorityRaw);
+      const lifecycleRaw = resolveLifecycleStatus(f);
       const code = escapeHtml(f.code || "FINDING");
       const title = escapeHtml(f.title || f.code || "Hallazgo de Seguridad");
       const sub = escapeHtml(f.subdomain || f.root_domain || "—");
@@ -689,6 +847,13 @@ function renderFindings() {
         f.category === "DANGLING_IP" ||
         String(f.code || "").includes("DANGLING_IP") ||
         String(f.code || "").includes("TAKEOVER");
+
+      let lifecycleBadge = `<span class="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-medium">Confirmado</span>`;
+      if (lifecycleRaw === "PENDING_CONFIRMATION") {
+        lifecycleBadge = `<span title="Histéresis 2-de-2: pendiente de segunda confirmación para evitar falsos positivos" class="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[10px] font-medium">En verificación 1/2</span>`;
+      } else if (lifecycleRaw === "AUTO_RESOLVED") {
+        lifecycleBadge = `<span class="px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.1] text-slate-400 text-[10px] font-medium">Auto-resuelto</span>`;
+      }
 
       const stepsHtml =
         Array.isArray(f.remediation_steps) && f.remediation_steps.length
@@ -709,7 +874,9 @@ function renderFindings() {
         <div class="p-5 hover:bg-white/[0.015] transition ${highlightClass}">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="px-2 py-0.5 rounded-md border text-[10px] font-mono font-semibold ${sevStyles[sev] || sevStyles.LOW}">${sev}</span>
+              <span title="Prioridad CTEM" class="px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold ${priorityStyles[priorityRaw] || priorityStyles.P3}">${priority}</span>
+              <span class="px-2 py-0.5 rounded-md border text-[10px] font-mono font-semibold ${sevStyles[sevRaw] || sevStyles.LOW}">${sev}</span>
+              ${lifecycleBadge}
               ${takeoverBadge}
               <h4 class="text-sm font-semibold text-white">${title}</h4>
             </div>
@@ -806,6 +973,10 @@ async function loadAuditLogs() {
   state.auditLogs = res.data.audit_logs || [];
   renderAuditLogs();
   renderSummaryRecentActivity();
+  updateSummaryLastScanLabel();
+  if (state.domains.length) {
+    renderDomains();
+  }
 }
 
 function classifyAuditLogMeta(log) {
@@ -822,18 +993,24 @@ function classifyAuditLogMeta(log) {
     action === "NEW_SUBDOMAIN" ||
     action === "REMOVED_SUBDOMAIN" ||
     action === "SSL_CHANGED" ||
-    action === "NEW_HIGH_RISK_FINDING"
+    action === "NEW_HIGH_RISK_FINDING" ||
+    action === "FINDING_CONFIRMED" ||
+    action === "FINDING_AUTO_RESOLVED" ||
+    action === "FINDING_DISCARDED_TRANSIENT" ||
+    action === "NEW_AUTH_SURFACE_EXPOSED" ||
+    action === "AUTH_SHIELDING_DEGRADED"
   ) {
     category = "DIFF";
   }
 
   let severity = String(details.severity || "").toUpperCase();
   if (!["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"].includes(severity)) {
-    if (action === "NEW_HIGH_RISK_FINDING") {
+    if (action === "NEW_HIGH_RISK_FINDING" || action === "FINDING_CONFIRMED" || action === "AUTH_SHIELDING_DEGRADED") {
       severity = "HIGH";
     } else if (
       action === "SSL_CHANGED" ||
       action === "NEW_SUBDOMAIN" ||
+      action === "NEW_AUTH_SURFACE_EXPOSED" ||
       action === "DOMAIN_DELETED" ||
       action === "DOMAIN_VERIFICATION_FAILED"
     ) {
@@ -851,7 +1028,10 @@ function classifyAuditLogMeta(log) {
 function formatAuditLogSummary(log, meta) {
   const { action, details, severity } = meta;
   const fqdn = details.fqdn || details.domain_id || "dominio";
-  const subdomain = details.subdomain || details.fqdn || "activo";
+  const subdomain = details.subdomain || details.fqdn || details.domain_id || "activo";
+  const sevAdj = humanizeSeverityAdjective(severity);
+  const readableTitle =
+    details.title && details.title !== details.code ? `: ${details.title}` : "";
 
   switch (action) {
     case "DOMAIN_CREATED":
@@ -871,13 +1051,13 @@ function formatAuditLogSummary(log, meta) {
       const findings = Number(details.findings_count || 0);
       const diffs = Number(details.diff_events_count || 0);
       return findings > 0
-        ? `Escaneo pasivo completado en ${fqdn}: ${assets} activo(s), ${findings} hallazgo(s) y ${diffs} cambio(s)`
-        : `Escaneo pasivo completado en ${fqdn}: ${assets} activo(s) descubierto(s) y ${diffs} cambio(s)`;
+        ? `Escaneo pasivo completado en ${fqdn}: ${pluralize(assets, "activo", "activos")}, ${pluralize(findings, "hallazgo", "hallazgos")} y ${pluralize(diffs, "cambio", "cambios")}`
+        : `Escaneo pasivo completado en ${fqdn}: ${pluralize(assets, "activo descubierto", "activos descubiertos")} y ${pluralize(diffs, "cambio", "cambios")}`;
     }
     case "ACTIVE_READONLY_SCAN_COMPLETED": {
       const findings = Number(details.findings_count || 0);
       const targets = Number(details.checked_targets_count || 0);
-      return `Escaneo activo completado en ${fqdn}: ${findings} hallazgo(s) detectado(s) en ${targets} activo(s)`;
+      return `Escaneo activo completado en ${fqdn}: ${pluralize(findings, "hallazgo detectado", "hallazgos detectados")} en ${pluralize(targets, "activo", "activos")}`;
     }
     case "NEW_SUBDOMAIN":
       return `Nuevo subdominio detectado: ${subdomain}`;
@@ -885,12 +1065,26 @@ function formatAuditLogSummary(log, meta) {
       return `Subdominio retirado o sin resolución DNS: ${subdomain}`;
     case "SSL_CHANGED":
       return `Cambio detectado en certificado SSL/TLS de ${subdomain}`;
+    case "NEW_AUTH_SURFACE_EXPOSED":
+      return `Nueva superficie de autenticación detectada en ${subdomain}`;
+    case "AUTH_SHIELDING_DEGRADED":
+      return `Degradación de blindaje perimetral detectada en ${subdomain}`;
+    case "FINDING_CONFIRMED":
+      return `Hallazgo ${sevAdj} confirmado en ${subdomain}${readableTitle}`;
+    case "FINDING_AUTO_RESOLVED":
+      return `Hallazgo resuelto automáticamente en ${subdomain}${readableTitle}`;
+    case "FINDING_DISCARDED_TRANSIENT":
+      return `Señal transitoria descartada tras re-verificación en ${subdomain}`;
     case "NEW_HIGH_RISK_FINDING": {
       const label = details.title || details.code || "Hallazgo de riesgo";
-      return `Nuevo hallazgo ${severity} en ${subdomain}: ${label}`;
+      return `Nuevo hallazgo ${sevAdj} en ${subdomain}: ${label}`;
     }
-    default:
-      return `Evento ${action} registrado${details.fqdn || details.subdomain ? ` en ${details.fqdn || details.subdomain}` : ""}`;
+    default: {
+      const target = details.subdomain || details.fqdn;
+      const humanized = action.toLowerCase().replace(/_/g, " ");
+      const capitalized = humanized.charAt(0).toUpperCase() + humanized.slice(1);
+      return target ? `${capitalized} en ${target}` : capitalized;
+    }
   }
 }
 
@@ -988,12 +1182,18 @@ function renderAuditLogs() {
           ? "bg-cyan-400"
           : "bg-emerald-400";
 
+      const originLabel = humanizeAuditOrigin(meta.isDiff);
+      const categoryLabel = humanizeAuditCategory(meta.category);
       const originBadge = meta.isDiff
-        ? `<span class="px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/25 text-cyan-300 text-[10px] font-mono">PERIMETER_DIFF</span>`
-        : `<span class="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-mono">PORTAL_ACTION</span>`;
+        ? `<span class="px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/25 text-cyan-300 text-[10px] font-medium">${escapeHtml(originLabel)}</span>`
+        : `<span class="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-medium">${escapeHtml(originLabel)}</span>`;
 
       const sevBadge = `<span class="px-2 py-0.5 rounded-md border text-[10px] font-mono font-semibold ${severityBadgeMap[meta.severity] || severityBadgeMap.INFO}">${escapeHtml(meta.severity)}</span>`;
-      const catBadge = `<span class="px-2 py-0.5 rounded-md border text-[10px] font-mono ${categoryBadgeMap[meta.category] || categoryBadgeMap.PORTAL}">${escapeHtml(meta.category)}</span>`;
+      const catBadge =
+        categoryLabel !== originLabel
+          ? `<span class="px-2 py-0.5 rounded-md border text-[10px] font-medium ${categoryBadgeMap[meta.category] || categoryBadgeMap.PORTAL}">${escapeHtml(categoryLabel)}</span>`
+          : "";
+      const technicalMeta = escapeHtml(`${log.type || "EVENT"} · ${meta.action}`);
 
       return `
         <div class="relative pl-6 pb-3 border-l border-white/[0.08] last:pb-0">
@@ -1002,8 +1202,8 @@ function renderAuditLogs() {
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex flex-wrap items-center gap-1.5">
                 ${sevBadge}
-                ${catBadge}
                 ${originBadge}
+                ${catBadge}
               </div>
               <span class="text-[11px] font-mono tabular-nums text-slate-500">${escapeHtml(formatIsoDate(log.timestamp))}</span>
             </div>
@@ -1016,7 +1216,8 @@ function renderAuditLogs() {
                 <span class="json-chevron inline-block transition-transform">▸</span>
                 <span>Ver JSON técnico</span>
               </summary>
-              <pre class="mt-2.5 p-3.5 rounded-lg terminal-box text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-words leading-relaxed">${safePrettyJson}</pre>
+              <div class="mt-2 text-[10px] font-mono text-slate-500">${technicalMeta}</div>
+              <pre class="mt-1.5 p-3.5 rounded-lg terminal-box text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre-wrap break-words leading-relaxed">${safePrettyJson}</pre>
             </details>
           </div>
         </div>`;
@@ -1055,11 +1256,11 @@ function switchTab(tabName) {
 
 async function refreshActiveTab() {
   if (state.activeTab === "summary") {
-    await Promise.all([loadSummary(), loadAuditLogs()]);
+    await Promise.all([loadSummary(), loadDomains(), loadAuditLogs()]);
   } else if (state.activeTab === "domains") {
-    await loadDomains();
+    await Promise.all([loadDomains(), loadFindingsAndAssets(), loadSummary()]);
   } else if (state.activeTab === "findings") {
-    await loadFindingsAndAssets();
+    await Promise.all([loadFindingsAndAssets(), loadDomains()]);
   } else if (state.activeTab === "audit") {
     await loadAuditLogs();
   }
@@ -1128,10 +1329,10 @@ async function handleDomainActionClick(event) {
         const assetsCount = res.data.assets_saved || 0;
         const findingsCount = res.data.findings_count || 0;
         showToast(
-          `Escaneo pasivo completado: ${assetsCount} activo(s) y ${findingsCount} hallazgo(s) detectado(s).`,
+          `Escaneo pasivo completado: ${pluralize(assetsCount, "activo", "activos")} y ${pluralize(findingsCount, "hallazgo detectado", "hallazgos detectados")}.`,
           "success"
         );
-        await Promise.all([loadSummary(), loadFindingsAndAssets(), loadAuditLogs()]);
+        await Promise.all([loadDomains(), loadSummary(), loadFindingsAndAssets(), loadAuditLogs()]);
       } else {
         showToast((res.data && res.data.detail) || "Error ejecutando escaneo pasivo.", "error");
       }
@@ -1150,10 +1351,10 @@ async function handleDomainActionClick(event) {
       });
       if (res.ok && res.data) {
         showToast(
-          `Escaneo activo completado: ${res.data.findings_count || 0} hallazgo(s) detectado(s).`,
+          `Escaneo activo completado: ${pluralize(res.data.findings_count || 0, "hallazgo detectado", "hallazgos detectados")}.`,
           "success"
         );
-        await Promise.all([loadSummary(), loadFindingsAndAssets(), loadAuditLogs()]);
+        await Promise.all([loadDomains(), loadSummary(), loadFindingsAndAssets(), loadAuditLogs()]);
       } else {
         showToast((res.data && res.data.detail) || "No autorizado para escaneo activo.", "error");
       }
@@ -1369,18 +1570,11 @@ function bindEvents() {
     domainsList.addEventListener("click", handleDomainActionClick);
   }
 
-  // Filters & Refresh Controls
-  const bindClick = (id, fn) => {
+  // Filters (Findings & Audit Log)
+  for (const id of ["filter-finding-severity", "filter-finding-domain", "filter-finding-priority"]) {
     const el = document.getElementById(id);
-    if (el) el.addEventListener("click", fn);
-  };
-  bindClick("btn-refresh-summary", loadSummary);
-  bindClick("btn-refresh-domains", loadDomains);
-  bindClick("btn-refresh-findings", loadFindingsAndAssets);
-  bindClick("btn-refresh-audit", loadAuditLogs);
-
-  const sevFilter = document.getElementById("filter-finding-severity");
-  if (sevFilter) sevFilter.addEventListener("change", loadFindingsAndAssets);
+    if (el) el.addEventListener("change", renderFindings);
+  }
 
   const auditFilter = document.getElementById("filter-audit-type");
   if (auditFilter) auditFilter.addEventListener("change", renderAuditLogs);

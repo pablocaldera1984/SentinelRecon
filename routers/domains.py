@@ -1,7 +1,7 @@
 # routers/domains.py
 """Router multi-tenant de autoservicio y verificación DNS TXT de dominios."""
-from datetime import datetime
-from typing import Any, Dict, List
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from firebase_admin import firestore
@@ -40,8 +40,38 @@ def _serialize_timestamp(value: Any) -> Any:
     return value
 
 
-def _serialize_domain_doc(doc_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+def _pick_latest_iso(*values: Any) -> Optional[str]:
+    latest_dt: Optional[datetime] = None
+    latest_iso: Optional[str] = None
+    for raw_val in values:
+        serialized = _serialize_timestamp(raw_val)
+        if not isinstance(serialized, str) or not serialized.strip():
+            continue
+        cleaned = serialized.strip()
+        if cleaned.endswith("Z"):
+            cleaned = cleaned[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(cleaned)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            dt_utc = dt.astimezone(timezone.utc)
+        except Exception:
+            continue
+        if latest_dt is None or dt_utc > latest_dt:
+            latest_dt = dt_utc
+            latest_iso = dt_utc.isoformat()
+    return latest_iso
+
+
+def _serialize_domain_doc(
+    doc_id: str,
+    data: Dict[str, Any],
+    open_findings_count: int = 0,
+) -> Dict[str, Any]:
     v_status = str(data.get("verification_status") or data.get("status") or "PENDING").strip().upper()
+    last_passive = _serialize_timestamp(data.get("last_passive_scan_at"))
+    last_active = _serialize_timestamp(data.get("last_active_scan_at"))
+    last_scan_at = _pick_latest_iso(last_active, last_passive)
     return {
         "domain_id": doc_id,
         "fqdn": data.get("fqdn", ""),
@@ -55,6 +85,10 @@ def _serialize_domain_doc(doc_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         "created_by": data.get("created_by"),
         "created_at": _serialize_timestamp(data.get("created_at")),
         "verified_at": _serialize_timestamp(data.get("verified_at")),
+        "last_passive_scan_at": last_passive,
+        "last_active_scan_at": last_active,
+        "last_scan_at": last_scan_at,
+        "open_findings_count": int(open_findings_count or 0),
         "rdap_expiration_date": data.get("rdap_expiration_date"),
         "rdap_days_remaining": data.get("rdap_days_remaining"),
         "ct_logs_summary": data.get("ct_logs_summary"),
@@ -123,11 +157,43 @@ def create_domain(
 @router.get("")
 def list_domains(user: UserContext = Depends(get_current_user_context)):
     db = get_firestore_client()
-    domains_col = db.collection("tenants").document(user.tenant_id).collection("domains")
+    tenant_ref = db.collection("tenants").document(user.tenant_id)
+    domains_col = tenant_ref.collection("domains")
+
+    domain_entries = [(snap.id, snap.to_dict() or {}) for snap in domains_col.stream()]
+
+    # Contar hallazgos abiertos por dominio (estrictamente aislado dentro de tenants/{tenant_id}/findings)
+    counts_by_domain_id: Dict[str, int] = {}
+    counts_by_root_domain: Dict[str, int] = {}
+    open_subdomains: List[str] = []
+    try:
+        for f_snap in tenant_ref.collection("findings").stream():
+            f_data = f_snap.to_dict() or {}
+            if str(f_data.get("status") or "OPEN").strip().upper() != "OPEN":
+                continue
+            f_dom_id = str(f_data.get("domain_id") or "").strip()
+            f_root = str(f_data.get("root_domain") or "").strip().lower().rstrip(".")
+            if f_dom_id:
+                counts_by_domain_id[f_dom_id] = counts_by_domain_id.get(f_dom_id, 0) + 1
+            elif f_root:
+                counts_by_root_domain[f_root] = counts_by_root_domain.get(f_root, 0) + 1
+            else:
+                f_sub = str(f_data.get("subdomain") or "").strip().lower().rstrip(".")
+                if f_sub:
+                    open_subdomains.append(f_sub)
+    except Exception:
+        pass
 
     items: List[Dict[str, Any]] = []
-    for snap in domains_col.stream():
-        items.append(_serialize_domain_doc(snap.id, snap.to_dict() or {}))
+    for doc_id, dom_data in domain_entries:
+        fqdn = str(dom_data.get("fqdn") or "").strip().lower().rstrip(".")
+        open_count = counts_by_domain_id.get(doc_id, 0)
+        if fqdn:
+            open_count += counts_by_root_domain.get(fqdn, 0)
+            open_count += sum(
+                1 for sub in open_subdomains if sub == fqdn or sub.endswith(f".{fqdn}")
+            )
+        items.append(_serialize_domain_doc(doc_id, dom_data, open_findings_count=open_count))
 
     return {
         "tenant_id": user.tenant_id,
