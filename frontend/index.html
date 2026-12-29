@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SentinelRecon — Portal Multi-Tenant EASM</title>
+  <link rel="icon" type="image/jpeg" href="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -107,16 +108,10 @@
   <section id="view-login" class="hidden auth-grid-bg min-h-screen flex items-center justify-center p-6">
     <div class="w-full max-w-[420px]">
       <div class="surface-card rounded-2xl p-8 shadow-2xl">
-        <div class="flex items-center gap-3 mb-7">
-          <div class="w-10 h-10 rounded-xl bg-white/[0.04] border border-white/[0.1] flex items-center justify-center text-cyan-400">
-            <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l8 4v5c0 5.25-3.5 9.74-8 11-4.5-1.26-8-5.75-8-11V7l8-4z" />
-            </svg>
-          </div>
-          <div>
-            <h1 class="text-lg font-semibold tracking-tight text-white">SentinelRecon</h1>
-            <p class="text-[11px] text-slate-400 font-medium tracking-wide">Workspace EASM Multi-Tenant</p>
-          </div>
+        <div class="text-center mb-7">
+          <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-16 h-16 object-contain mx-auto mb-3" />
+          <h1 class="text-lg font-semibold tracking-tight text-white">SentinelRecon</h1>
+          <p class="text-[11px] text-slate-400 font-medium tracking-wide mt-0.5">Workspace EASM Multi-Tenant</p>
         </div>
 
         <div id="login-config-warning" class="hidden mb-4 rounded-xl bg-amber-500/10 border border-amber-500/25 p-3.5 text-xs text-amber-200 leading-relaxed">
@@ -158,6 +153,7 @@
   <!-- 3. 2FA CHALLENGE VIEW (Existing TOTP) -->
   <section id="view-mfa-challenge" class="hidden auth-grid-bg min-h-screen flex items-center justify-center p-6">
     <div class="surface-card rounded-2xl p-8 max-w-[420px] w-full shadow-2xl">
+      <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-16 h-16 object-contain mx-auto mb-4" />
       <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[11px] font-medium mb-5">
         <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
         Verificación en dos pasos (TOTP)
@@ -193,6 +189,7 @@
   <!-- 4. MANDATORY 2FA TOTP ENROLLMENT VIEW -->
   <section id="view-mfa-enroll" class="hidden auth-grid-bg min-h-screen flex items-center justify-center p-6">
     <div class="surface-card rounded-2xl p-8 max-w-lg w-full shadow-2xl">
+      <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-16 h-16 object-contain mx-auto mb-4" />
       <div class="flex items-center justify-between gap-3 mb-5">
         <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] font-medium">
           <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
@@ -280,18 +277,11 @@
     <aside id="portal-sidebar"
       class="fixed inset-y-0 left-0 z-40 w-[240px] bg-obsidian-850 border-r border-white/[0.06] flex flex-col transform -translate-x-full lg:translate-x-0 transition-transform duration-200 ease-out">
 
-      <!-- Brand & Tenant -->
+      <!-- Brand -->
       <div class="h-16 px-4 flex items-center justify-between border-b border-white/[0.06]">
         <div class="flex items-center gap-2.5 min-w-0">
-          <div class="w-8 h-8 rounded-lg bg-white/[0.04] border border-white/[0.09] flex items-center justify-center text-cyan-400 shrink-0">
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.75" viewBox="0 0 24 24">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M12 3l8 4v5c0 5.25-3.5 9.74-8 11-4.5-1.26-8-5.75-8-11V7l8-4z" />
-            </svg>
-          </div>
-          <div class="min-w-0">
-            <div class="text-sm font-semibold tracking-tight text-white truncate">SentinelRecon</div>
-            <div id="nav-tenant-id" class="text-[11px] font-mono text-slate-400 truncate"></div>
-          </div>
+          <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-9 h-9 object-contain shrink-0" />
+          <span class="text-sm font-semibold tracking-tight text-white truncate">SentinelRecon</span>
         </div>
         <button id="btn-close-sidebar" type="button" aria-label="Cerrar menú"
           class="lg:hidden p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/[0.05]">
@@ -756,6 +746,6 @@
     </div>
   </div>
 
-  <script type="module" src="/portal/static/js/app.js?v=20261228b"></script>
+  <script type="module" src="/portal/static/js/app.js?v=20261229"></script>
 </body>
 </html>

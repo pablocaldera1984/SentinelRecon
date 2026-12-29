@@ -15,6 +15,7 @@ from services.dns_verifier import (
     normalize_and_validate_fqdn,
     verify_domain_txt,
 )
+from services.domain_cleanup import cascade_delete_domain_data
 from services.domain_verification import (
     VERIFICATION_METHOD_DNS_TXT,
     resolve_verification_method,
@@ -341,6 +342,14 @@ def delete_domain(
         )
 
     data = snap.to_dict() or {}
+    fqdn = str(data.get("fqdn") or "").strip().lower().rstrip(".")
+
+    cascade_res = cascade_delete_domain_data(
+        db=db,
+        tenant_id=user.tenant_id,
+        domain_id=domain_id,
+        fqdn=fqdn,
+    )
     doc_ref.delete()
 
     log_audit_event(
@@ -349,10 +358,18 @@ def delete_domain(
         event_type="PORTAL_ACTION",
         actor=user.email or user.uid,
         action="DOMAIN_DELETED",
-        details={"domain_id": domain_id, "fqdn": data.get("fqdn", "")},
+        details={
+            "domain_id": domain_id,
+            "fqdn": fqdn,
+            "deleted_assets_count": cascade_res["deleted_assets_count"],
+            "deleted_findings_count": cascade_res["deleted_findings_count"],
+        },
     )
 
     return {
         "status": "deleted",
         "domain_id": domain_id,
+        "fqdn": fqdn,
+        "deleted_assets_count": cascade_res["deleted_assets_count"],
+        "deleted_findings_count": cascade_res["deleted_findings_count"],
     }

@@ -11,7 +11,7 @@ import {
   logoutCurrentUser,
   resolveTotpSignInChallenge,
   subscribeAuthState,
-} from "/portal/static/js/auth.js?v=20261228b";
+} from "/portal/static/js/auth.js?v=20261229";
 import {
   calculatePostureScore,
   filterAssets,
@@ -27,7 +27,7 @@ import {
   resolveCtemPriority,
   resolveLifecycleStatus,
   sortFindingsByRisk,
-} from "/portal/static/js/portal_utils.js?v=20261228b";
+} from "/portal/static/js/portal_utils.js?v=20261229";
 
 const STATIC_EGRESS_IP = "136.113.160.136";
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * 56; // r=56 -> ~351.86
@@ -306,14 +306,12 @@ function renderPortalHeader() {
   const me = state.me;
   if (!me) return;
 
-  const tenantEl = document.getElementById("nav-tenant-id");
   const emailEl = document.getElementById("nav-user-email");
   const roleEl = document.getElementById("nav-user-role");
   const avatarEl = document.getElementById("nav-user-avatar");
   const zeroAiBanner = document.getElementById("summary-zero-ai-banner");
 
   const displayEmail = me.email || me.uid || "usuario";
-  if (tenantEl) tenantEl.textContent = me.tenant_id;
   if (emailEl) emailEl.textContent = displayEmail;
   if (roleEl) roleEl.textContent = me.tenant_role || me.role || "viewer";
   if (avatarEl) avatarEl.textContent = displayEmail.charAt(0).toUpperCase();
@@ -1099,9 +1097,15 @@ function formatAuditLogSummary(log, meta) {
     case "DOMAIN_VERIFICATION_FAILED":
       rawSummary = `Verificación DNS TXT fallida para ${fqdn} (registro pendiente de propagación)`;
       break;
-    case "DOMAIN_DELETED":
-      rawSummary = `Dominio ${fqdn} eliminado del inventario del tenant`;
+    case "DOMAIN_DELETED": {
+      const delAssets = Number(details.deleted_assets_count || 0);
+      const delFindings = Number(details.deleted_findings_count || 0);
+      rawSummary =
+        delAssets > 0 || delFindings > 0
+          ? `Dominio ${fqdn} eliminado del inventario del tenant (${pluralize(delAssets, "activo", "activos")} y ${pluralize(delFindings, "hallazgo depurado", "hallazgos depurados")})`
+          : `Dominio ${fqdn} eliminado del inventario del tenant`;
       break;
+    }
     case "PASSIVE_SCAN_COMPLETED": {
       const assets = Number(details.assets_discovered || 0);
       const findings = Number(details.findings_count || 0);
@@ -1463,7 +1467,7 @@ async function handleDomainActionClick(event) {
       });
       if (res.ok) {
         showToast(`Dominio ${fqdn} eliminado.`, "success");
-        await Promise.all([loadDomains(), loadSummary(), loadAuditLogs()]);
+        await Promise.all([loadDomains(), loadSummary(), loadFindingsAndAssets(), loadAuditLogs()]);
       } else {
         showToast("Error al eliminar el dominio.", "error");
       }
