@@ -17,6 +17,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 import api
+from routers.dashboard import calculate_posture_score
 
 client = TestClient(api.app)
 
@@ -128,6 +129,10 @@ def test_smoothed_posture_score_formula_rewards_remediation_and_avoids_premature
           oneCritFourHigh: U.calculatePostureScore(1, 4, 0, 0),
           oneCritThreeHigh: U.calculatePostureScore(1, 3, 0, 0),
           oneCritTwoHigh: U.calculatePostureScore(1, 2, 0, 0),
+          prodScenario: U.calculatePostureScore(1, 4, 10, 6),
+          prodAfterFixCrit: U.calculatePostureScore(0, 4, 10, 6),
+          prodAfterFixOneHigh: U.calculatePostureScore(1, 3, 10, 6),
+          prodAfterFixOneMed: U.calculatePostureScore(1, 4, 9, 6),
           fourteenMixed: U.calculatePostureScore(1, 4, 3, 6),
           afterFixingCrit: U.calculatePostureScore(0, 4, 3, 6),
           afterFixingCritAndTwoHigh: U.calculatePostureScore(0, 2, 3, 6),
@@ -142,15 +147,26 @@ def test_smoothed_posture_score_formula_rewards_remediation_and_avoids_premature
     assert result["clean"] == 100
     assert result["gradeClean"] == "Óptima"
 
+    # Paridad exacta entre Python (routers/dashboard.py) y JavaScript (portal_utils.js)
+    assert calculate_posture_score(0, 0, 0, 0) == result["clean"]
+    assert calculate_posture_score(1, 4, 10, 6) == result["prodScenario"]
+    assert calculate_posture_score(0, 4, 10, 6) == result["prodAfterFixCrit"]
+    assert calculate_posture_score(15, 20, 10, 10) == result["massiveCompromise"]
+
     # 1 crítico no colapsa ni aparece como "Óptima"
     assert 60 <= result["oneCrit"] < 75
     assert result["gradeOneCrit"] == "Atención"
 
-    # 1 crítico + 4 altos (y escenario de 14 hallazgos) NO cae a 0 / 100
-    assert result["oneCritFourHigh"] >= 35
-    assert result["fourteenMixed"] >= 30
+    # Escenario real reportado (1 CRITICAL, 4 HIGH, 10 MEDIUM, 6 LOW): rango realista 25–40 pts
+    assert 25 <= result["prodScenario"] <= 40
+    # Remediar incluso 1 solo hallazgo mueve el gauge visiblemente
+    assert result["prodAfterFixCrit"] - result["prodScenario"] >= 10
+    assert result["prodAfterFixOneHigh"] > result["prodScenario"]
+    assert result["prodAfterFixOneMed"] > result["prodScenario"]
 
-    # Remediar 1 o 2 hallazgos produce una mejora visible y estricta
+    # 1 crítico + 4 altos y 14 hallazgos mixtos nunca caen a 0
+    assert result["oneCritFourHigh"] >= 40
+    assert result["fourteenMixed"] >= 35
     assert result["afterFixingCrit"] - result["fourteenMixed"] >= 10
     assert result["afterFixingCritAndTwoHigh"] - result["afterFixingCrit"] >= 10
     assert result["oneCritThreeHigh"] - result["oneCritFourHigh"] >= 5
@@ -221,6 +237,10 @@ def test_pluralize_and_humanization_helpers_in_portal_utils():
           noScan: U.formatRelativeScanTime(null, {now_ms}),
           ago18h: U.formatRelativeScanTime("{eighteen_hours_ago}", {now_ms}),
           ago10m: U.formatRelativeScanTime("{ten_mins_ago}", {now_ms}),
+          normMulti: U.normalizeHistoricalAuditText("Escaneo activo completado en empresa.cl: 14 hallazgo(s) detectado(s) en 4 activo(s)"),
+          normSingle: U.normalizeHistoricalAuditText("1 hallazgo(s) detectado(s) y 1 cambio(s)"),
+          normZero: U.normalizeHistoricalAuditText("0 cambio(s)"),
+          normConfirmed: U.normalizeHistoricalAuditText("Evento FINDING_CONFIRMED registrado en api.empresa.cl"),
         }};
         console.log(JSON.stringify(out));
         """
@@ -238,6 +258,13 @@ def test_pluralize_and_humanization_helpers_in_portal_utils():
     assert result["noScan"] == "Sin escaneos"
     assert result["ago18h"] == "hace 18h"
     assert result["ago10m"] == "hace 10m"
+    assert (
+        result["normMulti"]
+        == "Escaneo activo completado en empresa.cl: 14 hallazgos detectados en 4 activos"
+    )
+    assert result["normSingle"] == "1 hallazgo detectado y 1 cambio"
+    assert result["normZero"] == "0 cambios"
+    assert result["normConfirmed"] == "Hallazgo confirmado en api.empresa.cl"
 
 
 # =====================================================================
@@ -366,6 +393,82 @@ def test_backend_summary_domains_and_findings_expose_ctem_sorting_and_metadata()
         assert [f["finding_id"] for f in f_p0.json()["findings"]] == ["f_crit"]
 
 
+def test_backend_legacy_fallbacks_derive_last_scan_from_audit_logs_and_confirm_legacy_findings():
+    """Verifica fallbacks reales para documentos históricos sin last_scan_at, lifecycle_status ni ctem_priority."""
+    fake_db = FakeFirestore()
+    ts_audit_scan = datetime(2026, 12, 28, 3, 15, 0, tzinfo=timezone.utc)
+
+    fake_db.store["tenants/tenant_ux_demo"] = {
+        "name": "Tenant Legacy",
+        "ai_enabled": False,
+    }
+    # Dominio sin last_active_scan_at ni last_passive_scan_at en su doc
+    fake_db.store["tenants/tenant_ux_demo/domains/legacy_cl"] = {
+        "domain_id": "legacy_cl",
+        "fqdn": "legacy.cl",
+        "verification_status": "VERIFIED",
+        "active_scan_enabled": True,
+    }
+    # Evento SCAN en audit_logs como única fuente del último escaneo
+    fake_db.store["tenants/tenant_ux_demo/audit_logs/log_scan_1"] = {
+        "type": "PERIMETER_DIFF",
+        "action": "ACTIVE_READONLY_SCAN_COMPLETED",
+        "actor": "cloud-scheduler",
+        "details": {"domain_id": "legacy_cl", "fqdn": "legacy.cl", "findings_count": 21},
+        "timestamp": ts_audit_scan,
+    }
+    # Sembrar escenario exacto 1 CRITICAL, 4 HIGH, 10 MEDIUM, 6 LOW sin lifecycle_status ni ctem_priority
+    # Mezclando status="OPEN" y status="CONFIRMED"
+    legacy_specs = (
+        [("CRITICAL", "OPEN")] * 1
+        + [("HIGH", "CONFIRMED")] * 4
+        + [("MEDIUM", "OPEN")] * 10
+        + [("LOW", "OPEN")] * 6
+    )
+    for idx, (sev, st) in enumerate(legacy_specs):
+        fake_db.store[f"tenants/tenant_ux_demo/findings/legacy_{idx}"] = {
+            "finding_id": f"legacy_{idx}",
+            "domain_id": "legacy_cl",
+            "root_domain": "legacy.cl",
+            "subdomain": f"svc{idx}.legacy.cl",
+            "code": f"LEGACY_CODE_{idx}",
+            "severity": sev,
+            "status": st,
+        }
+
+    with patch("core.firebase_client.init_firebase_app"), \
+         patch("core.firebase_client.auth.verify_id_token", return_value=VALID_TOTP_CLAIMS), \
+         patch("routers.dashboard.get_firestore_client", return_value=fake_db), \
+         patch("routers.domains.get_firestore_client", return_value=fake_db):
+
+        sum_resp = client.get("/api/v1/dashboard/summary", headers=_auth_headers())
+        assert sum_resp.status_code == 200
+        summary = sum_resp.json()
+        assert summary["last_scan_at"] == ts_audit_scan.isoformat()
+        assert summary["open_findings_by_lifecycle"] == {
+            "CONFIRMED": 21,
+            "PENDING_CONFIRMATION": 0,
+        }
+        assert 25 <= summary["posture_score"] <= 40
+
+        dom_resp = client.get("/api/v1/domains", headers=_auth_headers())
+        assert dom_resp.status_code == 200
+        dom = dom_resp.json()["domains"][0]
+        assert dom["last_scan_at"] == ts_audit_scan.isoformat()
+        assert dom["open_findings_count"] == 21
+
+        # Cada hallazgo legacy debe salir enriquecido con ctem_priority y lifecycle_status=CONFIRMED, y P0 primero
+        f_resp = client.get("/api/v1/dashboard/findings", headers=_auth_headers())
+        assert f_resp.status_code == 200
+        findings = f_resp.json()["findings"]
+        assert len(findings) == 21
+        assert findings[0]["ctem_priority"] == "P0"
+        assert findings[0]["severity"] == "CRITICAL"
+        assert findings[0]["lifecycle_status"] == "CONFIRMED"
+        assert findings[-1]["ctem_priority"] == "P3"
+        assert findings[-1]["severity"] == "LOW"
+
+
 # =====================================================================
 # 5. Copy Profesional, Limpieza de Redundancias y Guardas de Seguridad en /portal
 # =====================================================================
@@ -378,6 +481,12 @@ def test_portal_html_and_js_polish_copy_ctem_controls_and_security_guards():
     assert html_resp.status_code == 200
     assert app_resp.status_code == 200
     assert utils_resp.status_code == 200
+
+    # Cabeceras anti-caché activas para evitar JS stale en producción tras deploy
+    assert "no-cache" in html_resp.headers.get("cache-control", "")
+    assert "no-store" in html_resp.headers.get("cache-control", "")
+    assert "no-cache" in app_resp.headers.get("cache-control", "")
+    assert "no-store" in app_resp.headers.get("cache-control", "")
 
     html = html_resp.text
     app_js = app_resp.text
@@ -426,11 +535,12 @@ def test_portal_html_and_js_polish_copy_ctem_controls_and_security_guards():
     assert 'id="summary-last-scan"' in html
     assert 'id="kpi-lifecycle-confirmed"' in html
     assert 'id="kpi-lifecycle-pending"' in html
-    assert "En verificación 1/2" in app_js
+    assert "En verificación (1/2)" in app_js
     assert "Confirmado" in app_js
     assert "Último escaneo:" in app_js
     assert "sortFindingsByRisk" in app_js
     assert "calculatePostureScore" in app_js
+    assert "normalizeHistoricalAuditText" in app_js
 
     # 7. Invariantes de seguridad frontend intactos
     assert "escapeHtml" in app_js

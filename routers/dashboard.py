@@ -1,6 +1,7 @@
 # routers/dashboard.py
 """Router de lectura multi-tenant para el Dashboard del portal protegido con 2FA."""
 from datetime import datetime, timezone
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, Query
@@ -33,7 +34,25 @@ LIFECYCLE_RANK: Dict[str, int] = {
     "AUTO_RESOLVED": 2,
     "DISCARDED_TRANSIENT": 3,
 }
+OPEN_FINDING_STATUSES = frozenset({"OPEN", "CONFIRMED"})
 SCAN_AUDIT_ACTIONS = frozenset({"PASSIVE_SCAN_COMPLETED", "ACTIVE_READONLY_SCAN_COMPLETED"})
+
+
+def calculate_posture_score(crit: int, high: int, med: int, low: int) -> int:
+    """Índice determinista de postura (0–100 pts) con decaimiento exponencial suavizado.
+
+    Sincronizado exactamente con frontend/js/portal_utils.js:
+    W = 32*C + 11*H + 3.5*M + 1.2*L; score = round(100 * exp(-W / 105)).
+    """
+    c = max(0, int(crit or 0))
+    h = max(0, int(high or 0))
+    m = max(0, int(med or 0))
+    l = max(0, int(low or 0))
+    weighted_risk = c * 32.0 + h * 11.0 + m * 3.5 + l * 1.2
+    if weighted_risk <= 0.0:
+        return 100
+    raw = 100.0 * math.exp(-weighted_risk / 105.0)
+    return max(0, min(100, int(math.floor(raw + 0.5))))
 
 
 def _serialize_value(value: Any) -> Any:
@@ -146,6 +165,15 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
     domains_verified = 0
     domains_pending = 0
     scan_timestamps: List[Any] = []
+    try:
+        tenant_snap = tenant_ref.get()
+        if tenant_snap.exists:
+            t_data = tenant_snap.to_dict() or {}
+            if t_data.get("last_scan_at") is not None:
+                scan_timestamps.append(t_data.get("last_scan_at"))
+    except Exception:
+        pass
+
     for snap in tenant_ref.collection("domains").stream():
         data = snap.to_dict() or {}
         domains_total += 1
@@ -154,10 +182,9 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
             domains_verified += 1
         else:
             domains_pending += 1
-        if data.get("last_active_scan_at") is not None:
-            scan_timestamps.append(data.get("last_active_scan_at"))
-        if data.get("last_passive_scan_at") is not None:
-            scan_timestamps.append(data.get("last_passive_scan_at"))
+        for ts_field in ("last_active_scan_at", "last_passive_scan_at", "last_scan_at"):
+            if data.get(ts_field) is not None:
+                scan_timestamps.append(data.get(ts_field))
 
     assets_total = 0
     assets_wildcards = 0
@@ -184,22 +211,24 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
     }
     for snap in tenant_ref.collection("findings").stream():
         data = snap.to_dict() or {}
-        f_status = str(data.get("status") or "OPEN").upper()
-        f_lifecycle = str(data.get("lifecycle_status") or "").upper()
+        f_status = str(data.get("status") or "OPEN").strip().upper()
+        f_lifecycle = str(data.get("lifecycle_status") or "").strip().upper()
+        is_open = f_status in OPEN_FINDING_STATUSES
+
         if f_lifecycle in findings_by_lifecycle:
             findings_by_lifecycle[f_lifecycle] += 1
-        elif f_status == "OPEN":
+        elif is_open:
             findings_by_lifecycle["CONFIRMED"] += 1
         elif f_status == "RESOLVED":
             findings_by_lifecycle["AUTO_RESOLVED"] += 1
 
-        if f_status != "OPEN":
+        if not is_open:
             continue
         if f_lifecycle == "PENDING_CONFIRMATION":
             open_findings_by_lifecycle["PENDING_CONFIRMATION"] += 1
         else:
             open_findings_by_lifecycle["CONFIRMED"] += 1
-        sev = str(data.get("severity") or "").upper()
+        sev = str(data.get("severity") or "").strip().upper()
         if sev in open_findings_by_severity:
             open_findings_by_severity[sev] += 1
 
@@ -207,13 +236,32 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
     if last_scan_at is None:
         try:
             audit_scan_ts: List[Any] = []
+            audit_diff_ts: List[Any] = []
             for snap in tenant_ref.collection("audit_logs").stream():
                 log_data = snap.to_dict() or {}
-                if str(log_data.get("action") or "").upper() in SCAN_AUDIT_ACTIONS:
-                    audit_scan_ts.append(log_data.get("timestamp"))
-            last_scan_at = _pick_latest_iso(audit_scan_ts)
+                action_up = str(log_data.get("action") or "").strip().upper()
+                log_type_up = str(log_data.get("type") or "").strip().upper()
+                log_ts = (
+                    log_data.get("timestamp")
+                    or log_data.get("detected_at")
+                    or log_data.get("created_at")
+                )
+                if log_ts is None:
+                    continue
+                if action_up in SCAN_AUDIT_ACTIONS or "SCAN" in action_up:
+                    audit_scan_ts.append(log_ts)
+                elif log_type_up == "PERIMETER_DIFF":
+                    audit_diff_ts.append(log_ts)
+            last_scan_at = _pick_latest_iso(audit_scan_ts) or _pick_latest_iso(audit_diff_ts)
         except Exception:
             last_scan_at = None
+
+    posture_score = calculate_posture_score(
+        open_findings_by_severity["CRITICAL"],
+        open_findings_by_severity["HIGH"],
+        open_findings_by_severity["MEDIUM"],
+        open_findings_by_severity["LOW"],
+    )
 
     ai_enabled = is_ai_allowed(db, user.tenant_id)
     compliance_profile = get_tenant_compliance_profile(db, user.tenant_id)
@@ -223,6 +271,7 @@ def get_dashboard_summary(user: UserContext = Depends(get_current_user_context))
         "ai_enabled": ai_enabled,
         "compliance_profile": compliance_profile,
         "last_scan_at": last_scan_at,
+        "posture_score": posture_score,
         "domains": {
             "total": domains_total,
             "verified": domains_verified,
@@ -274,17 +323,25 @@ def list_dashboard_findings(
     items: List[Dict[str, Any]] = []
     for snap in findings_col.stream():
         doc = _serialize_doc(snap.id, snap.to_dict() or {}, id_field="finding_id")
-        doc_sev = str(doc.get("severity") or "").upper()
-        doc_status = str(doc.get("status") or "OPEN").upper()
+        doc_sev = str(doc.get("severity") or "").strip().upper()
+        doc_status = str(doc.get("status") or "OPEN").strip().upper()
         doc_lifecycle = str(
-            doc.get("lifecycle_status") or ("CONFIRMED" if doc_status == "OPEN" else "AUTO_RESOLVED")
-        ).upper()
+            doc.get("lifecycle_status")
+            or ("CONFIRMED" if doc_status in OPEN_FINDING_STATUSES else "AUTO_RESOLVED")
+        ).strip().upper()
         doc_priority = _resolve_finding_priority(doc)
+
+        doc["ctem_priority"] = doc_priority
+        doc["lifecycle_status"] = doc_lifecycle
 
         if sev_filter and doc_sev != sev_filter:
             continue
-        if status_filter and doc_status != status_filter:
-            continue
+        if status_filter:
+            if status_filter == "OPEN":
+                if doc_status not in OPEN_FINDING_STATUSES:
+                    continue
+            elif doc_status != status_filter:
+                continue
         if lifecycle_filter and doc_lifecycle != lifecycle_filter:
             continue
         if domain_filter and not _matches_domain_filter(doc, domain_filter):

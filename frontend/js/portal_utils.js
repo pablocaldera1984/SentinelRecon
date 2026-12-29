@@ -50,11 +50,11 @@ export function calculatePostureScore(crit, high, med, low) {
   const m = Math.max(0, Number(med) || 0);
   const l = Math.max(0, Number(low) || 0);
 
-  const weightedRisk = c * 32 + h * 12 + m * 4 + l * 1.5;
+  const weightedRisk = c * 32 + h * 11 + m * 3.5 + l * 1.2;
   if (weightedRisk <= 0) {
     return 100;
   }
-  const rawScore = 100 * Math.exp(-weightedRisk / 95);
+  const rawScore = 100 * Math.exp(-weightedRisk / 105);
   return Math.max(0, Math.min(100, Math.round(rawScore)));
 }
 
@@ -126,7 +126,9 @@ export function resolveLifecycleStatus(finding) {
   const status = String((finding && finding.status) || "OPEN")
     .trim()
     .toUpperCase();
-  return status === "RESOLVED" ? "AUTO_RESOLVED" : "CONFIRMED";
+  if (status === "RESOLVED") return "AUTO_RESOLVED";
+  if (status === "DISCARDED") return "DISCARDED_TRANSIENT";
+  return "CONFIRMED";
 }
 
 /**
@@ -252,4 +254,51 @@ export function humanizeAuditCategory(category) {
   if (c === "SCAN") return "Escaneo";
   if (c === "DIFF") return "Perímetro";
   return "Portal";
+}
+
+/**
+ * Normaliza mensajes históricos ya almacenados en Firestore al renderizarlos:
+ * - Reemplaza "Evento FINDING_CONFIRMED registrado en <dom>" por "Hallazgo confirmado en <dom>".
+ * - Limpia pluralizaciones robóticas con "(s)" respetando singular/plural según el número precedente.
+ */
+export function normalizeHistoricalAuditText(rawText) {
+  let text = String(rawText == null ? "" : rawText);
+  if (!text) return "";
+
+  text = text
+    .replace(/Evento\s+FINDING_CONFIRMED\s+registrado\s+en\s+/gi, "Hallazgo confirmado en ")
+    .replace(/Evento\s+FINDING_CONFIRMED\s+registrado/gi, "Hallazgo confirmado")
+    .replace(
+      /Evento\s+FINDING_AUTO_RESOLVED\s+registrado\s+en\s+/gi,
+      "Hallazgo resuelto automáticamente en "
+    )
+    .replace(
+      /Evento\s+FINDING_DISCARDED_TRANSIENT\s+registrado\s+en\s+/gi,
+      "Señal transitoria descartada en "
+    );
+
+  // Frases encadenadas con número y sufijo "(s)" (ej. 14 items detectados)
+  text = text.replace(
+    /(\d+)\s+([a-zA-ZáéíóúñÁÉÍÓÚÑ]+)\(s\)\s+([a-zA-ZáéíóúñÁÉÍÓÚÑ]+)\(s\)/g,
+    (_m, numStr, word1, word2) => {
+      const n = Number(numStr);
+      return Math.abs(n) === 1
+        ? `${numStr} ${word1} ${word2}`
+        : `${numStr} ${word1}s ${word2}s`;
+    }
+  );
+
+  // Sustantivo simple con número y sufijo "(s)"
+  text = text.replace(
+    /(\d+)\s+([a-zA-ZáéíóúñÁÉÍÓÚÑ]+)\(s\)/g,
+    (_m, numStr, word) => {
+      const n = Number(numStr);
+      return Math.abs(n) === 1 ? `${numStr} ${word}` : `${numStr} ${word}s`;
+    }
+  );
+
+  // Cualquier sustantivo remanente con "(s)" sin número precedente
+  text = text.replace(/([a-zA-ZáéíóúñÁÉÍÓÚÑ]+)\(s\)/g, "$1s");
+
+  return text;
 }

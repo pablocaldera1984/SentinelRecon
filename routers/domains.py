@@ -21,6 +21,7 @@ from services.domain_verification import (
 )
 
 router = APIRouter(prefix="/api/v1/domains", tags=["Domains"])
+OPEN_FINDING_STATUSES = frozenset({"OPEN", "CONFIRMED"})
 
 
 class DomainCreateRequest(BaseModel):
@@ -67,11 +68,17 @@ def _serialize_domain_doc(
     doc_id: str,
     data: Dict[str, Any],
     open_findings_count: int = 0,
+    fallback_last_scan_at: Any = None,
 ) -> Dict[str, Any]:
     v_status = str(data.get("verification_status") or data.get("status") or "PENDING").strip().upper()
     last_passive = _serialize_timestamp(data.get("last_passive_scan_at"))
     last_active = _serialize_timestamp(data.get("last_active_scan_at"))
-    last_scan_at = _pick_latest_iso(last_active, last_passive)
+    last_scan_at = _pick_latest_iso(
+        last_active,
+        last_passive,
+        data.get("last_scan_at"),
+        fallback_last_scan_at,
+    )
     return {
         "domain_id": doc_id,
         "fqdn": data.get("fqdn", ""),
@@ -169,7 +176,7 @@ def list_domains(user: UserContext = Depends(get_current_user_context)):
     try:
         for f_snap in tenant_ref.collection("findings").stream():
             f_data = f_snap.to_dict() or {}
-            if str(f_data.get("status") or "OPEN").strip().upper() != "OPEN":
+            if str(f_data.get("status") or "OPEN").strip().upper() not in OPEN_FINDING_STATUSES:
                 continue
             f_dom_id = str(f_data.get("domain_id") or "").strip()
             f_root = str(f_data.get("root_domain") or "").strip().lower().rstrip(".")
@@ -184,6 +191,33 @@ def list_domains(user: UserContext = Depends(get_current_user_context)):
     except Exception:
         pass
 
+    # Respaldo de último escaneo por dominio desde audit_logs para dominios históricos sin campo explícito
+    scan_ts_by_domain_id: Dict[str, List[Any]] = {}
+    scan_ts_by_fqdn: Dict[str, List[Any]] = {}
+    try:
+        for log_snap in tenant_ref.collection("audit_logs").stream():
+            log_data = log_snap.to_dict() or {}
+            action_up = str(log_data.get("action") or "").strip().upper()
+            log_type_up = str(log_data.get("type") or "").strip().upper()
+            if "SCAN" not in action_up and log_type_up != "PERIMETER_DIFF":
+                continue
+            log_ts = (
+                log_data.get("timestamp")
+                or log_data.get("detected_at")
+                or log_data.get("created_at")
+            )
+            if log_ts is None:
+                continue
+            details = log_data.get("details") if isinstance(log_data.get("details"), dict) else {}
+            l_dom_id = str(details.get("domain_id") or "").strip()
+            l_fqdn = str(details.get("fqdn") or "").strip().lower().rstrip(".")
+            if l_dom_id:
+                scan_ts_by_domain_id.setdefault(l_dom_id, []).append(log_ts)
+            if l_fqdn:
+                scan_ts_by_fqdn.setdefault(l_fqdn, []).append(log_ts)
+    except Exception:
+        pass
+
     items: List[Dict[str, Any]] = []
     for doc_id, dom_data in domain_entries:
         fqdn = str(dom_data.get("fqdn") or "").strip().lower().rstrip(".")
@@ -193,7 +227,18 @@ def list_domains(user: UserContext = Depends(get_current_user_context)):
             open_count += sum(
                 1 for sub in open_subdomains if sub == fqdn or sub.endswith(f".{fqdn}")
             )
-        items.append(_serialize_domain_doc(doc_id, dom_data, open_findings_count=open_count))
+        audit_candidates = list(scan_ts_by_domain_id.get(doc_id) or []) + list(
+            scan_ts_by_fqdn.get(fqdn) or []
+        )
+        fallback_scan = _pick_latest_iso(*audit_candidates) if audit_candidates else None
+        items.append(
+            _serialize_domain_doc(
+                doc_id,
+                dom_data,
+                open_findings_count=open_count,
+                fallback_last_scan_at=fallback_scan,
+            )
+        )
 
     return {
         "tenant_id": user.tenant_id,

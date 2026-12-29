@@ -11,7 +11,7 @@ import {
   logoutCurrentUser,
   resolveTotpSignInChallenge,
   subscribeAuthState,
-} from "/portal/static/js/auth.js";
+} from "/portal/static/js/auth.js?v=20261228";
 import {
   calculatePostureScore,
   filterFindings,
@@ -20,11 +20,12 @@ import {
   humanizeAuditCategory,
   humanizeAuditOrigin,
   humanizeSeverityAdjective,
+  normalizeHistoricalAuditText,
   pluralize,
   resolveCtemPriority,
   resolveLifecycleStatus,
   sortFindingsByRisk,
-} from "/portal/static/js/portal_utils.js";
+} from "/portal/static/js/portal_utils.js?v=20261228";
 
 const STATIC_EGRESS_IP = "136.113.160.136";
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * 56; // r=56 -> ~351.86
@@ -324,9 +325,12 @@ function renderPortalHeader() {
 // Vista 1: Resumen (KPIs + SVG Gauge Determinista + Actividad Reciente)
 // =====================================================================
 
-function renderPostureGauge(crit, high, med, low) {
+function renderPostureGauge(crit, high, med, low, explicitScore = null) {
   const totalOpen = crit + high + med + low;
-  const score = calculatePostureScore(crit, high, med, low);
+  const score =
+    typeof explicitScore === "number" && Number.isFinite(explicitScore)
+      ? Math.max(0, Math.min(100, Math.round(explicitScore)))
+      : calculatePostureScore(crit, high, med, low);
   const { strokeColor, gradeLabel, pillClass, caption } = getPostureGrade(score, totalOpen);
 
   const arcEl = document.getElementById("posture-gauge-arc");
@@ -437,18 +441,21 @@ function resolveLatestScanTimestamp(preferredTimestamp = null) {
     if (dom.last_active_scan_at) candidates.push(dom.last_active_scan_at);
     if (dom.last_passive_scan_at) candidates.push(dom.last_passive_scan_at);
   }
+  const diffFallback = [];
   for (const log of state.auditLogs || []) {
     const act = String(log.action || "").toUpperCase();
-    if (
-      (act === "PASSIVE_SCAN_COMPLETED" || act === "ACTIVE_READONLY_SCAN_COMPLETED") &&
-      log.timestamp
-    ) {
-      candidates.push(log.timestamp);
+    const ts = log.timestamp || log.detected_at || log.created_at;
+    if (!ts) continue;
+    if (act.includes("SCAN")) {
+      candidates.push(ts);
+    } else if (log.type === "PERIMETER_DIFF") {
+      diffFallback.push(ts);
     }
   }
+  const pool = candidates.length ? candidates : diffFallback;
   let latestTs = null;
   let latestMs = -Infinity;
-  for (const raw of candidates) {
+  for (const raw of pool) {
     const ms = new Date(raw).getTime();
     if (!Number.isNaN(ms) && ms > latestMs) {
       latestMs = ms;
@@ -491,8 +498,12 @@ async function loadSummary() {
   const high = Number(sev.HIGH || 0);
   const med = Number(sev.MEDIUM || 0);
   const low = Number(sev.LOW || 0);
-  const confirmedCount = Number(openLife.CONFIRMED || 0);
+  const totalOpen = crit + high + med + low;
+  let confirmedCount = Number(openLife.CONFIRMED || 0);
   const pendingCount = Number(openLife.PENDING_CONFIRMATION || 0);
+  if (confirmedCount === 0 && pendingCount === 0 && totalOpen > 0) {
+    confirmedCount = totalOpen;
+  }
 
   setText("kpi-domains-total", dom.total || 0);
   setText("kpi-domains-verified", dom.verified || 0);
@@ -527,7 +538,7 @@ async function loadSummary() {
   }
 
   updateSummaryLastScanLabel();
-  renderPostureGauge(crit, high, med, low);
+  renderPostureGauge(crit, high, med, low, data.posture_score);
 }
 
 // =====================================================================
@@ -538,17 +549,25 @@ function resolveDomainLastScan(dom) {
   const candidates = [dom.last_scan_at, dom.last_active_scan_at, dom.last_passive_scan_at].filter(Boolean);
   const fqdn = String(dom.fqdn || "").trim().toLowerCase();
   const domId = String(dom.domain_id || "").trim();
+  const diffFallback = [];
   for (const log of state.auditLogs || []) {
     const act = String(log.action || "").toUpperCase();
-    if (act !== "PASSIVE_SCAN_COMPLETED" && act !== "ACTIVE_READONLY_SCAN_COMPLETED") continue;
+    const isScan = act.includes("SCAN");
+    const isDiff = log.type === "PERIMETER_DIFF";
+    if (!isScan && !isDiff) continue;
     const d = log && typeof log.details === "object" && log.details ? log.details : {};
     if ((d.domain_id && d.domain_id === domId) || (d.fqdn && String(d.fqdn).toLowerCase() === fqdn)) {
-      if (log.timestamp) candidates.push(log.timestamp);
+      const ts = log.timestamp || log.detected_at || log.created_at;
+      if (ts) {
+        if (isScan) candidates.push(ts);
+        else diffFallback.push(ts);
+      }
     }
   }
+  const pool = candidates.length ? candidates : diffFallback;
   let latestTs = null;
   let latestMs = -Infinity;
-  for (const raw of candidates) {
+  for (const raw of pool) {
     const ms = new Date(raw).getTime();
     if (!Number.isNaN(ms) && ms > latestMs) {
       latestMs = ms;
@@ -565,7 +584,8 @@ function resolveDomainOpenFindingsCount(dom) {
   const fqdn = String(dom.fqdn || "").trim().toLowerCase().replace(/\.$/, "");
   const domId = String(dom.domain_id || "").trim().toLowerCase();
   return (state.findings || []).filter((f) => {
-    if (String(f.status || "OPEN").toUpperCase() !== "OPEN") return false;
+    const st = String(f.status || "OPEN").trim().toUpperCase();
+    if (st !== "OPEN" && st !== "CONFIRMED") return false;
     const fDomId = String(f.domain_id || "").trim().toLowerCase();
     const fRoot = String(f.root_domain || "").trim().toLowerCase().replace(/\.$/, "");
     const fSub = String(f.subdomain || "").trim().toLowerCase().replace(/\.$/, "");
@@ -850,7 +870,7 @@ function renderFindings() {
 
       let lifecycleBadge = `<span class="px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[10px] font-medium">Confirmado</span>`;
       if (lifecycleRaw === "PENDING_CONFIRMATION") {
-        lifecycleBadge = `<span title="Histéresis 2-de-2: pendiente de segunda confirmación para evitar falsos positivos" class="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[10px] font-medium">En verificación 1/2</span>`;
+        lifecycleBadge = `<span title="Histéresis 2-de-2: pendiente de segunda confirmación para evitar falsos positivos" class="px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[10px] font-medium">En verificación (1/2)</span>`;
       } else if (lifecycleRaw === "AUTO_RESOLVED") {
         lifecycleBadge = `<span class="px-2 py-0.5 rounded-md bg-white/[0.04] border border-white/[0.1] text-slate-400 text-[10px] font-medium">Auto-resuelto</span>`;
       }
@@ -1033,59 +1053,85 @@ function formatAuditLogSummary(log, meta) {
   const readableTitle =
     details.title && details.title !== details.code ? `: ${details.title}` : "";
 
+  let rawSummary;
   switch (action) {
     case "DOMAIN_CREATED":
-      return `Dominio ${fqdn} registrado en estado PENDING`;
+      rawSummary = `Dominio ${fqdn} registrado en estado PENDING`;
+      break;
     case "DOMAIN_VERIFIED":
-      return `Propiedad verificada vía DNS TXT para ${fqdn} (escaneo activo habilitado)`;
+      rawSummary = `Propiedad verificada vía DNS TXT para ${fqdn} (escaneo activo habilitado)`;
+      break;
     case "DOMAIN_VERIFIED_BY_CONTRACT": {
       const refSuffix = details.contract_ref ? ` (${details.contract_ref})` : "";
-      return `Dominio ${fqdn} verificado por contrato${refSuffix} (escaneo activo habilitado)`;
+      rawSummary = `Dominio ${fqdn} verificado por contrato${refSuffix} (escaneo activo habilitado)`;
+      break;
     }
     case "DOMAIN_VERIFICATION_FAILED":
-      return `Verificación DNS TXT fallida para ${fqdn} (registro pendiente de propagación)`;
+      rawSummary = `Verificación DNS TXT fallida para ${fqdn} (registro pendiente de propagación)`;
+      break;
     case "DOMAIN_DELETED":
-      return `Dominio ${fqdn} eliminado del inventario del tenant`;
+      rawSummary = `Dominio ${fqdn} eliminado del inventario del tenant`;
+      break;
     case "PASSIVE_SCAN_COMPLETED": {
       const assets = Number(details.assets_discovered || 0);
       const findings = Number(details.findings_count || 0);
       const diffs = Number(details.diff_events_count || 0);
-      return findings > 0
-        ? `Escaneo pasivo completado en ${fqdn}: ${pluralize(assets, "activo", "activos")}, ${pluralize(findings, "hallazgo", "hallazgos")} y ${pluralize(diffs, "cambio", "cambios")}`
-        : `Escaneo pasivo completado en ${fqdn}: ${pluralize(assets, "activo descubierto", "activos descubiertos")} y ${pluralize(diffs, "cambio", "cambios")}`;
+      rawSummary =
+        findings > 0
+          ? `Escaneo pasivo completado en ${fqdn}: ${pluralize(assets, "activo", "activos")}, ${pluralize(findings, "hallazgo", "hallazgos")} y ${pluralize(diffs, "cambio", "cambios")}`
+          : `Escaneo pasivo completado en ${fqdn}: ${pluralize(assets, "activo descubierto", "activos descubiertos")} y ${pluralize(diffs, "cambio", "cambios")}`;
+      break;
     }
     case "ACTIVE_READONLY_SCAN_COMPLETED": {
       const findings = Number(details.findings_count || 0);
       const targets = Number(details.checked_targets_count || 0);
-      return `Escaneo activo completado en ${fqdn}: ${pluralize(findings, "hallazgo detectado", "hallazgos detectados")} en ${pluralize(targets, "activo", "activos")}`;
+      rawSummary = `Escaneo activo completado en ${fqdn}: ${pluralize(findings, "hallazgo detectado", "hallazgos detectados")} en ${pluralize(targets, "activo", "activos")}`;
+      break;
     }
     case "NEW_SUBDOMAIN":
-      return `Nuevo subdominio detectado: ${subdomain}`;
+      rawSummary = `Nuevo subdominio detectado: ${subdomain}`;
+      break;
     case "REMOVED_SUBDOMAIN":
-      return `Subdominio retirado o sin resolución DNS: ${subdomain}`;
+      rawSummary = `Subdominio retirado o sin resolución DNS: ${subdomain}`;
+      break;
     case "SSL_CHANGED":
-      return `Cambio detectado en certificado SSL/TLS de ${subdomain}`;
+      rawSummary = `Cambio detectado en certificado SSL/TLS de ${subdomain}`;
+      break;
     case "NEW_AUTH_SURFACE_EXPOSED":
-      return `Nueva superficie de autenticación detectada en ${subdomain}`;
+      rawSummary = `Nueva superficie de autenticación detectada en ${subdomain}`;
+      break;
     case "AUTH_SHIELDING_DEGRADED":
-      return `Degradación de blindaje perimetral detectada en ${subdomain}`;
+      rawSummary = `Degradación de blindaje perimetral detectada en ${subdomain}`;
+      break;
     case "FINDING_CONFIRMED":
-      return `Hallazgo ${sevAdj} confirmado en ${subdomain}${readableTitle}`;
+      rawSummary = `Hallazgo ${sevAdj} confirmado en ${subdomain}${readableTitle}`;
+      break;
     case "FINDING_AUTO_RESOLVED":
-      return `Hallazgo resuelto automáticamente en ${subdomain}${readableTitle}`;
+      rawSummary = `Hallazgo resuelto automáticamente en ${subdomain}${readableTitle}`;
+      break;
     case "FINDING_DISCARDED_TRANSIENT":
-      return `Señal transitoria descartada tras re-verificación en ${subdomain}`;
+      rawSummary = `Señal transitoria descartada tras re-verificación en ${subdomain}`;
+      break;
     case "NEW_HIGH_RISK_FINDING": {
       const label = details.title || details.code || "Hallazgo de riesgo";
-      return `Nuevo hallazgo ${sevAdj} en ${subdomain}: ${label}`;
+      rawSummary = `Nuevo hallazgo ${sevAdj} en ${subdomain}: ${label}`;
+      break;
     }
     default: {
-      const target = details.subdomain || details.fqdn;
-      const humanized = action.toLowerCase().replace(/_/g, " ");
-      const capitalized = humanized.charAt(0).toUpperCase() + humanized.slice(1);
-      return target ? `${capitalized} en ${target}` : capitalized;
+      const persistedMsg = log.summary || log.message || details.summary;
+      if (persistedMsg) {
+        rawSummary = String(persistedMsg);
+      } else {
+        const target = details.subdomain || details.fqdn;
+        const humanized = action.toLowerCase().replace(/_/g, " ");
+        const capitalized = humanized.charAt(0).toUpperCase() + humanized.slice(1);
+        rawSummary = target ? `${capitalized} en ${target}` : capitalized;
+      }
+      break;
     }
   }
+
+  return normalizeHistoricalAuditText(rawSummary);
 }
 
 function renderAuditKeyDetails(log, meta) {
