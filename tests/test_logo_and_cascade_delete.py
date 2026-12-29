@@ -386,11 +386,13 @@ def test_logo_asset_endpoint_sidebar_cleanup_and_cache_busting():
     html = html_resp.text
     app_js = app_resp.text
 
-    # Favicon + logo en sidebar (sin cápsula) y en login/2FA (w-16 h-16)
-    assert '<link rel="icon" type="image/jpeg" href="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229"' in html
-    assert 'src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-9 h-9 object-contain shrink-0"' in html
-    assert 'src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-16 h-16 object-contain mx-auto' in html
-    assert "/portal/static/js/app.js?v=20261229" in html
+    # Favicon + logo en sidebar (w-11 h-11 con scale-125 + mix-blend-lighten) y en login/2FA (w-16 h-16)
+    assert '<link rel="icon" type="image/jpeg" href="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229b"' in html
+    assert 'class="w-11 h-11 overflow-hidden shrink-0 flex items-center justify-center"' in html
+    assert 'src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229b" alt="SentinelRecon" class="w-full h-full scale-125 object-contain mix-blend-lighten"' in html
+    assert 'class="text-lg font-semibold tracking-tight leading-none text-white truncate">SentinelRecon</span>' in html
+    assert 'src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229b" alt="SentinelRecon" class="w-16 h-16 object-contain mix-blend-lighten mx-auto' in html
+    assert "/portal/static/js/app.js?v=20261229b" in html
 
     # Subtítulo dinámico del tenant en sidebar eliminado sin referencias rotas
     assert "nav-tenant-id" not in html

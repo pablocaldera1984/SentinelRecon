@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>SentinelRecon — Portal Multi-Tenant EASM</title>
-  <link rel="icon" type="image/jpeg" href="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" />
+  <link rel="icon" type="image/jpeg" href="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229b" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
@@ -109,7 +109,7 @@
     <div class="w-full max-w-[420px]">
       <div class="surface-card rounded-2xl p-8 shadow-2xl">
         <div class="text-center mb-7">
-          <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-16 h-16 object-contain mx-auto mb-3" />
+          <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229b" alt="SentinelRecon" class="w-16 h-16 object-contain mix-blend-lighten mx-auto mb-3" />
           <h1 class="text-lg font-semibold tracking-tight text-white">SentinelRecon</h1>
           <p class="text-[11px] text-slate-400 font-medium tracking-wide mt-0.5">Workspace EASM Multi-Tenant</p>
         </div>
@@ -153,7 +153,7 @@
   <!-- 3. 2FA CHALLENGE VIEW (Existing TOTP) -->
   <section id="view-mfa-challenge" class="hidden auth-grid-bg min-h-screen flex items-center justify-center p-6">
     <div class="surface-card rounded-2xl p-8 max-w-[420px] w-full shadow-2xl">
-      <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-16 h-16 object-contain mx-auto mb-4" />
+      <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229b" alt="SentinelRecon" class="w-16 h-16 object-contain mix-blend-lighten mx-auto mb-4" />
       <div class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-[11px] font-medium mb-5">
         <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
         Verificación en dos pasos (TOTP)
@@ -189,7 +189,7 @@
   <!-- 4. MANDATORY 2FA TOTP ENROLLMENT VIEW -->
   <section id="view-mfa-enroll" class="hidden auth-grid-bg min-h-screen flex items-center justify-center p-6">
     <div class="surface-card rounded-2xl p-8 max-w-lg w-full shadow-2xl">
-      <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-16 h-16 object-contain mx-auto mb-4" />
+      <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229b" alt="SentinelRecon" class="w-16 h-16 object-contain mix-blend-lighten mx-auto mb-4" />
       <div class="flex items-center justify-between gap-3 mb-5">
         <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/25 text-amber-300 text-[11px] font-medium">
           <span class="w-1.5 h-1.5 rounded-full bg-amber-400"></span>
@@ -280,8 +280,10 @@
       <!-- Brand -->
       <div class="h-16 px-4 flex items-center justify-between border-b border-white/[0.06]">
         <div class="flex items-center gap-2.5 min-w-0">
-          <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229" alt="SentinelRecon" class="w-9 h-9 object-contain shrink-0" />
-          <span class="text-sm font-semibold tracking-tight text-white truncate">SentinelRecon</span>
+          <div class="w-11 h-11 overflow-hidden shrink-0 flex items-center justify-center">
+            <img src="/portal/static/assets/LogoSentinelRecon.jpeg?v=20261229b" alt="SentinelRecon" class="w-full h-full scale-125 object-contain mix-blend-lighten" />
+          </div>
+          <span class="text-lg font-semibold tracking-tight leading-none text-white truncate">SentinelRecon</span>
         </div>
         <button id="btn-close-sidebar" type="button" aria-label="Cerrar menú"
           class="lg:hidden p-1.5 rounded-md text-slate-400 hover:text-white hover:bg-white/[0.05]">
@@ -746,6 +748,6 @@
     </div>
   </div>
 
-  <script type="module" src="/portal/static/js/app.js?v=20261229"></script>
+  <script type="module" src="/portal/static/js/app.js?v=20261229b"></script>
 </body>
 </html>

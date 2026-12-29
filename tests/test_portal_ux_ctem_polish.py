@@ -627,7 +627,7 @@ def test_portal_html_and_js_polish_copy_ctem_controls_and_security_guards():
     assert 'id="summary-last-scan"' in html
     assert 'id="kpi-lifecycle-confirmed"' in html
     assert 'id="kpi-lifecycle-pending"' in html
-    assert "/portal/static/js/app.js?v=20261229" in html
+    assert "/portal/static/js/app.js?v=20261229b" in html
     assert "populateDomainFilters" in app_js
     assert "filterAssets" in app_js
     assert "filterAuditLogs" in app_js

@@ -11,7 +11,7 @@ import {
   logoutCurrentUser,
   resolveTotpSignInChallenge,
   subscribeAuthState,
-} from "/portal/static/js/auth.js?v=20261229";
+} from "/portal/static/js/auth.js?v=20261229b";
 import {
   calculatePostureScore,
   filterAssets,
@@ -27,7 +27,7 @@ import {
   resolveCtemPriority,
   resolveLifecycleStatus,
   sortFindingsByRisk,
-} from "/portal/static/js/portal_utils.js?v=20261229";
+} from "/portal/static/js/portal_utils.js?v=20261229b";
 
 const STATIC_EGRESS_IP = "136.113.160.136";
 const GAUGE_CIRCUMFERENCE = 2 * Math.PI * 56; // r=56 -> ~351.86
